@@ -1,0 +1,16 @@
+# 构建产物
+build/
+dist-out/
+*.o
+*.a
+*.exe
+
+# 下载缓存与抓取数据（含第三方安装包与 cookie，不入库）
+downloads/
+
+# 构建临时目录
+%TMPMAKE%/
+
+# 日志与临时文件
+*.log
+*.tmp
