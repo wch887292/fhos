@@ -48,6 +48,14 @@ USER_BLOB := $(BUILD)/user_prog_blob.o
 HEAP_BIN  := $(BUILD)/heap_prog.bin
 HEAP_BLOB := $(BUILD)/heap_prog_blob.o
 
+# ---- Stage1.8.4：fhcrt 用户态 CRT 支撑库（mingw 编译，固定基址 0x8050000000） ----
+FHCRT_OBJ := $(BUILD)/fhcrt.o
+FHCRT_PE  := $(BUILD)/fhcrt.pe
+FHCRT_BIN := $(BUILD)/fhcrt.bin
+FHCRT_BLOB:= $(BUILD)/fhcrt_blob.o
+FHCRT_SYMS:= $(BUILD)/fhcrt_syms.h
+FHCRT_LD  := tools/fhcrt.ld
+
 # ---- kernel64 对象 ----
 KERNEL64_S := kernel64/entry64.S kernel64/isr64.S kernel64/context.S \
                kernel64/syscall_entry.S kernel64/usermode_enter.S
@@ -62,7 +70,8 @@ KERNEL64_C := kernel64/kmain64.c kernel64/console.c kernel64/serial.c \
               kernel64/umsched.c kernel64/pe.c kernel64/win32.c
 KERNEL64_OBJS := $(patsubst %.S,$(BUILD)/%.o,$(KERNEL64_S)) \
                  $(patsubst %.c,$(BUILD)/%.o,$(KERNEL64_C)) \
-                 $(USER_BLOB) $(HEAP_BLOB)
+                 $(USER_BLOB) $(HEAP_BLOB) $(FHCRT_BLOB)
+
 
 .PHONY: all clean check
 
@@ -145,7 +154,7 @@ $(BUILD)/kernel64/%.o: kernel64/%.S
 
 $(BUILD)/kernel64/%.o: kernel64/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS64) -c $< -o $@
+	$(CC) $(CFLAGS64) -I$(BUILD) -c $< -o $@
 
 $(BUILD)/kernel64.bin: $(KERNEL64_OBJS) kernel64/linker.ld
 	$(LD) -m elf_x86_64 -nostdlib -z noexecstack -T kernel64/linker.ld -o $(BUILD)/kernel64.elf $(KERNEL64_OBJS)
@@ -188,3 +197,28 @@ $(BUILD)/WIN.EXE: user/win32_hello.c | $(BUILD)
 	    -Wl,--image-base,0x8000000000 \
 	    -o $@ $< -lkernel32
 	@echo "[ok] WIN.EXE $$(stat -c%s $@) bytes (mingw-w64 PE32+)"
+
+# ---- Stage1.8.4：fhcrt 规则 ----
+$(FHCRT_OBJ): user/fhcrt.c | $(BUILD)
+	$(MINGW) -ffreestanding -nostdlib -fno-builtin -fno-stack-protector \
+	    -fno-asynchronous-unwind-tables -mno-red-zone -O2 -Wall -Wextra \
+	    -c $< -o $@
+
+$(FHCRT_PE): $(FHCRT_OBJ) $(FHCRT_LD)
+	x86_64-w64-mingw32-ld -m i386pep -nostdlib -e 0 -T $(FHCRT_LD) \
+	    --image-base 0 --file-alignment 0x200 --section-alignment 0x200 \
+	    -o $@ $(FHCRT_OBJ)
+
+$(FHCRT_BIN): $(FHCRT_PE)
+	x86_64-w64-mingw32-objcopy -O binary -j .fcrt $< $@
+	@echo "[ok] fhcrt.bin $$(stat -c%s $@) bytes"
+
+$(FHCRT_SYMS): $(FHCRT_PE) tools/mkfhcrt.py
+	$(PYTHON) tools/mkfhcrt.py $(FHCRT_PE) $@
+
+$(FHCRT_BLOB): $(FHCRT_BIN)
+	cd $(BUILD) && $(LD) -m elf_x86_64 -r -b binary -o fhcrt_blob.o fhcrt.bin
+	@echo "[ok] fhcrt_blob.o"
+
+# win32.c 需要生成的符号表头文件
+$(BUILD)/kernel64/win32.o: $(FHCRT_SYMS)

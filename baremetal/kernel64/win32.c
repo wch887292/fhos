@@ -8,6 +8,14 @@
  * ============================================================ */
 
 #include "win32.h"
+#include "usermode.h"     /* USER_STACK_TOP / USER_STACK_BASE */
+/* fhcrt 导出符号：名字 + 在库镜像里的偏移（库装在固定地址，偏移即地址低位） */
+struct fhcrt_sym { const char *name; u32 off; };
+#include "fhcrt_syms.h"      /* 由 tools/mkfhcrt.py 从 fhcrt 目标文件生成 */
+
+/* fhcrt 的裸镜像（Makefile 里 ld -r -b binary 打进来的） */
+extern u8 _binary_fhcrt_bin_start[];
+extern u8 _binary_fhcrt_bin_end[];
 
 #define PE_IMAGE_VADDR_   0x0000008000000000ULL
 #define DIR_IMPORT_OFF    120u        /* PE32+ 可选头里 DataDirectory[1] 的偏移 */
@@ -182,6 +190,100 @@ static int w_build_stub_page(u64 *pml4)
     return 0;
 }
 
+/* ---------- TEB / TLS ---------- */
+
+/* x64 NT_TIB 布局（Windows 真实偏移）：
+ *   +0x00 ExceptionList         +0x28 ArbitraryUserPointer
+ *   +0x08 StackBase             +0x30 Self            ← CRT 启动链第一个要读的
+ *   +0x10 StackLimit            +0x38 EnvironmentPointer
+ *   +0x18 SubSystemTib          +0x40 ClientId {pid,tid}
+ *   +0x20 FiberData             +0x50 ThreadLocalStoragePointer
+ *   +0x58 ProcessEnvironmentBlock
+ */
+int win32_setup_teb(u64 *pml4, u32 pid, u32 tid, u64 *out_teb)
+{
+    u8 *teb, *tls;
+    int rc;
+
+    if (!pml4 || !out_teb) return -50;
+
+    teb = (u8 *)pmm_alloc_page();
+    tls = (u8 *)pmm_alloc_page();
+    if (!teb || !tls) {
+        if (teb) pmm_free_page(teb);
+        if (tls) pmm_free_page(tls);
+        return -51;
+    }
+    memset(teb, 0, 4096);
+    memset(tls, 0, 4096);
+
+    *(u64 *)(teb + 0x00) = ~0ULL;                 /* ExceptionList：SEH 链结束 */
+    *(u64 *)(teb + 0x08) = USER_STACK_TOP;
+    *(u64 *)(teb + 0x10) = USER_STACK_BASE;
+    *(u64 *)(teb + 0x30) = USER_TEB_VADDR;        /* Self */
+    *(u32 *)(teb + 0x40) = pid;
+    *(u32 *)(teb + 0x44) = tid;
+    *(u64 *)(teb + 0x50) = USER_TLS_VADDR;        /* TLS 槽数组 */
+
+    rc = paging_map_user_4k(pml4, USER_TEB_VADDR, (u64)teb, 0x002u);
+    if (rc == 0)
+        rc = paging_map_user_4k(pml4, USER_TLS_VADDR, (u64)tls, 0x002u);
+    if (rc != 0) {
+        klog("teb: map failed rc=%d", rc);
+        return -52;
+    }
+
+    *out_teb = USER_TEB_VADDR;
+    klog("teb: pid=%u tid=%u teb=0x%x%08x stackbase=0x%x%08x",
+         pid, tid, (u32)(USER_TEB_VADDR >> 32), (u32)USER_TEB_VADDR,
+         (u32)(USER_STACK_TOP >> 32), (u32)USER_STACK_TOP);
+    return 0;
+}
+
+/* ---------- fhcrt 装载 ---------- */
+
+/* 把 fhcrt 镜像铺到用户空间的 FHCRT_BASE。
+ * 每个进程一份（bss 里有堆指针、free list、iob 等可写状态，不能共享）。
+ * 已映射过就直接返回。 */
+static int w_load_fhcrt(u64 *pml4)
+{
+    const u8 *src = _binary_fhcrt_bin_start;
+    u64 size = (u64)(_binary_fhcrt_bin_end - _binary_fhcrt_bin_start);
+    u64 off;
+
+    if (!pml4 || size == 0) return -40;
+    if (size > FHCRT_MAX) {
+        klog("fhcrt: image too big %u bytes", (u32)size);
+        return -41;
+    }
+    if (paging_user_phys(pml4, FHCRT_BASE)) return 0;   /* 已装载 */
+
+    for (off = 0; off < size; off += 4096u) {
+        void *pg = pmm_alloc_page();
+        u32 n;
+        if (!pg) return -42;
+        memset(pg, 0, 4096);
+        if (paging_map_user_4k(pml4, FHCRT_BASE + off, (u64)pg, 0x002u) != 0) {
+            pmm_free_page(pg);
+            return -43;
+        }
+        n = (u32)((size - off > 4096u) ? 4096u : (size - off));
+        memcpy(pg, src + off, n);
+    }
+    klog("fhcrt: loaded %u bytes at 0x%x%08x (%u symbols)",
+         (u32)size, (u32)(FHCRT_BASE >> 32), (u32)FHCRT_BASE, (u32)FHCRT_SYM_COUNT);
+    return 0;
+}
+
+static int w_fhcrt_index(const char *name)
+{
+    u32 i;
+    for (i = 0; i < FHCRT_SYM_COUNT; i++) {
+        if (w_streq_ci(fhcrt_syms[i].name, name)) return (int)i;
+    }
+    return -1;
+}
+
 static int w_lookup(const char *dll, const char *name)
 {
     u32 i;
@@ -216,6 +318,11 @@ int win32_patch_imports(u64 *pml4, const u8 *src, u64 file_size)
     }
 
     klog("win32: import directory rva=0x%x size=%u", imp_rva, imp_size);
+    rc = w_load_fhcrt(pml4);
+    if (rc != 0) {
+        klog("win32: fhcrt load failed rc=%d", rc);
+        return rc;
+    }
     rc = w_build_stub_page(pml4);
     if (rc != 0) return rc;
 
@@ -250,17 +357,21 @@ int win32_patch_imports(u64 *pml4, const u8 *src, u64 file_size)
             if (w_read_str(pml4, PE_IMAGE_VADDR_ + (u32)t + 2u, fname, sizeof(fname)) != 0)
                 return -24;
 
-            idx = w_lookup(dll, fname);
-            if (idx < 0) {
-                klog("win32: UNRESOLVED import %s!%s", dll, fname);
-                return -25;
+            idx = w_fhcrt_index(fname);
+            if (idx >= 0) {
+                /* fhcrt 已装载在固定地址：IAT 直接指向实现（MS ABI 原样传参） */
+                stub = FHCRT_BASE + fhcrt_syms[idx].off;
+            } else {
+                idx = w_lookup(dll, fname);
+                if (idx < 0) {
+                    klog("win32: UNRESOLVED import %s!%s", dll, fname);
+                    return -25;
+                }
+                stub = WIN32_STUB_VADDR + (u64)idx * WIN32_STUB_SLOT;
             }
-
-            stub = WIN32_STUB_VADDR + (u64)idx * WIN32_STUB_SLOT;
             if (win32_uwrite(pml4, PE_IMAGE_VADDR_ + ft + (u64)i * 8, &stub, 8) != 0) return -26;
 
-            klog("win32: IAT %s!%s -> 0x%x (syscall %u)",
-                 dll, fname, (u32)stub, win_syms[idx].nr);
+            klog("win32: IAT %s!%s -> 0x%x", dll, fname, (u32)stub);
         }
     }
     return 0;

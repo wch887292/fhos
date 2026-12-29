@@ -216,6 +216,7 @@ u32 fat32_read(struct vnode *node, u64 offset, void *buf, u32 len)
         }
         if (done >= len) break;
         c = fat_next_cluster(c);
+        pos = 0;          /* 进入下一簇必须从头开始，否则 s >= spc 会提前跳出 */
     }
     return done;
 }

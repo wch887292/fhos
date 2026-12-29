@@ -409,8 +409,13 @@ int paging_map_user_4k(u64 *pml4, u64 virt, u64 phys, u64 flags)
     return 0;
 }
 
-/* 反查用户虚拟地址对应的物理页（按需复制数据到用户空间时要用）。
- * 返回 0 表示没有映射（或这里是大页）。 */
+/* 反查用户虚拟地址对应的物理地址（按需复制数据到用户空间时要用）。
+ * 返回 0 表示没有映射。
+ *
+ * 必须支持 2MB 大页：用户栈、用户代码窗口这些都是 PD 级 2MB 映射铺的，
+ * 只有 PE 镜像是逐页 4K 铺的。早期版本遇到 PG_PS 直接返回 0，结果
+ * "内核替用户态读栈上的缓冲区"全部失败 —— 表现为 printf 的每个字符
+ * 都不见了，而 .rdata 里的常量字符串照样能打印。 */
 u64 paging_user_phys(u64 *pml4, u64 virt)
 {
     u64 *pd, *pt, e;
@@ -419,7 +424,12 @@ u64 paging_user_phys(u64 *pml4, u64 virt)
     pd = user_pd(pml4, virt, 0);
     if (!pd || pd == (u64 *)1) return 0;
     e = pd[virt_pd_index(virt)];
-    if (!(e & PG_P) || (e & PG_PS)) return 0;
+    if (!(e & PG_P)) return 0;
+    /* 2MB 大页：只返回到页基址，页内偏移由调用方（w_copy 等）自己加。
+     * 这里必须和下面 4K 分支保持同一语义 —— 早先返回"基址+偏移"，
+     * 调用方再加一次偏移，读到了隔壁物理块，表现为读到一堆 0。 */
+    if (e & PG_PS)
+        return e & ~0x1FFFFFULL;
     pt = (u64 *)(e & ~0xFFFULL);
     e = pt[virt_pt_index(virt)];
     if (!(e & PG_P)) return 0;

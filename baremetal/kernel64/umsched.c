@@ -242,9 +242,11 @@ int umsched_run_pe(const char *file)
 
     /* 文件缓冲仍是 2MB 一块：贴上去的 PE 文件本身不大，
      * 映像"展开后"才可能超过 2MB，那是 pe_map_into 逐页铺的事。 */
-    while (total + 4096 < PAGE_2M &&
-           (n = (u32)vfs_read(fd, file_pa + total, 4096)) > 0)
-        total += n;
+    /* 一次读整个文件：vfs_read 单次大块只走一遍簇链。
+     * （Stage1.8.4：原来 4KB 一块地读，每块都从起始簇重新遍历簇链，
+     *  498KB 的 mingw 程序要 20 多秒才读完。） */
+    n = (u32)vfs_read(fd, file_pa, PAGE_2M - 4096);
+    if (n != (u32)-1) total = n;
     vfs_close(fd);
 
     klog("pe: read '%s' %u bytes from FAT32 volume", file, (u32)total);
@@ -271,6 +273,11 @@ int umsched_run_pe(const char *file)
     /* Stage1.8.3：映像铺好后补导入表 —— Windows 程序靠这一步才能调 API */
     if (rc == 0)
         rc = win32_patch_imports(p->pml4, file_pa, total);
+    /* Stage1.8.4：mingw 的启动链第一件事就是读 %gs:0x30（TEB.Self） */
+    if (rc == 0)
+        rc = win32_setup_teb(p->pml4, p->pid, p->pid, &p->teb);
+    if (rc == 0)
+        klog("pe: teb ready at 0x%x", (u32)p->teb);
     pmm_free_2m(file_pa);
     if (rc != 0) {
         klog("pe: load FAILED rc=%d", rc);

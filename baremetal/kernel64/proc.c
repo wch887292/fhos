@@ -30,6 +30,7 @@ struct process *proc_create(const char *name)
     if (!p->pml4) return NULL;
     p->threads = NULL;
     p->thread_count = 0;
+    p->teb = 0;
     memset(p->handles, 0, sizeof(p->handles));
 
     memset(p->name, 0, sizeof(p->name));

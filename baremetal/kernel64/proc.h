@@ -25,6 +25,7 @@ struct process {
     struct thread *threads;
     u32  thread_count;
     struct handle handles[MAX_HANDLES];
+    u64  teb;                  /* Stage1.8.4：用户态 TEB 虚拟地址，0 = 无（纯 syscall 进程） */
     int  used;
 };
 

@@ -79,6 +79,10 @@ def check_elf(path, expect64, base, limit, label):
         if p_type != 1:
             continue
         has_load = True
+        # filesz == 0 的段是纯 bss：不写镜像、只占运行时内存，
+        # 不参与"能否装进加载窗口"的判断（它由 PMM 保留区保证可写）。
+        if p_filesz == 0:
+            continue
         if not (base <= p_vaddr < limit):
             in_window = False
         if p_vaddr + p_memsz > limit:

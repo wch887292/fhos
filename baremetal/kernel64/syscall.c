@@ -197,6 +197,97 @@ static u64 nt_w32_closehandle(u64 a, u64 b, u64 c, u64 d, u64 e)
     return 1;                               /* 句柄是假的，关掉总成功 */
 }
 
+/* ---------- Stage1.8.4：fhcrt 后端 ----------
+ * fhcrt 跑在用户态，但它要输出的缓冲区、要的堆都在用户地址空间里，
+ * 所以这里统一用 win32_uread / paging_map_user_4k 按"当前进程"翻译。 */
+
+/* 输出：把用户缓冲区逐页读出来打到控制台，同时串口留一份。 */
+/* 单字符输出：字符按值传（rdi=字符），内核不去读用户内存。 */
+static u64 nt_fc_putch(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    char one[2];
+    (void)b; (void)c; (void)d; (void)e;
+    one[0] = (char)(u8)a;
+    one[1] = 0;
+    console_putc(one[0]);
+    serial_puts(one);
+    return 1;
+}
+
+static u64 nt_fc_write(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    struct process *p = proc_current();
+    char buf[512];
+    u64 va = a, left = b;
+    u64 done = 0;
+
+    (void)c; (void)d; (void)e;
+    if (!p || !p->pml4) return (u64)-1;
+
+    while (left) {
+        u32 n = (left > sizeof(buf)) ? (u32)sizeof(buf) : (u32)left;
+        u32 i;
+        if (win32_uread(p->pml4, va, buf, n) != 0) return done ? done : (u64)-1;
+        for (i = 0; i < n; i++) console_putc(buf[i]);
+        buf[n < sizeof(buf) ? n : sizeof(buf) - 1] = 0;
+        serial_puts(buf);
+        va += n; left -= n; done += n;
+    }
+    return done;
+}
+
+/* 堆：每进程一段独立区域，按 4KB 向上取整，申请到就当场映射并清零。
+ * 用 pid 选槽，避免两个进程抢同一个指针。 */
+#define FC_BRK_SLOTS  8
+#define FC_BRK_BASE   0x0000008060000000ULL
+#define FC_BRK_STRIDE 0x0000000002000000ULL     /* 每进程 32MB 上限 */
+
+static u64 g_fc_brk[FC_BRK_SLOTS];
+
+static u64 nt_fc_brk(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    struct process *p = proc_current();
+    u32 slot;
+    u64 base, need, start, v;
+
+    (void)b; (void)c; (void)d; (void)e;
+    if (!p || !p->pml4 || a == 0) return 0;
+
+    slot = p->pid % FC_BRK_SLOTS;
+    base = FC_BRK_BASE + (u64)slot * FC_BRK_STRIDE;
+    if (!g_fc_brk[slot]) g_fc_brk[slot] = base;
+
+    need  = (a + 0xFFFu) & ~0xFFFULL;
+    start = g_fc_brk[slot];
+    if (start + need > base + FC_BRK_STRIDE) {
+        klog("fcrt: heap exhausted pid=%u", p->pid);
+        return 0;
+    }
+
+    for (v = start; v < start + need; v += 4096u) {
+        void *pg = pmm_alloc_page();
+        if (!pg) return 0;
+        memset(pg, 0, 4096);
+        if (paging_map_user_4k(p->pml4, v, (u64)pg, 0x002u) != 0) {
+            pmm_free_page(pg);
+            return 0;
+        }
+    }
+    g_fc_brk[slot] = start + need;
+    return start;
+}
+
+static u64 nt_fc_exit(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    return nt_thread_exit(a, b, c, d, e);
+}
+
+static u64 nt_fc_ticks(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    return (u64)pit_ticks() * 10ull;
+}
+
 /* ---------- 路由表 ---------- */
 
 static sys_fn sys_table[] = {
@@ -217,6 +308,11 @@ static sys_fn sys_table[] = {
     [SYS_W32_TICKCOUNT]    = nt_w32_tickcount,
     [SYS_W32_GETPID]       = nt_get_pid,
     [SYS_W32_CLOSEHANDLE]  = nt_w32_closehandle,
+    [SYS_FC_WRITE]         = nt_fc_write,
+    [SYS_FC_BRK]           = nt_fc_brk,
+    [SYS_FC_EXIT]          = nt_fc_exit,
+    [SYS_FC_TICKS]         = nt_fc_ticks,
+    [SYS_FC_PUTCH]         = nt_fc_putch,
 };
 
 #define SYS_COUNT (sizeof(sys_table) / sizeof(sys_table[0]))

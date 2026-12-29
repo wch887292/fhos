@@ -9,17 +9,20 @@
 构建产物 `build/fhos.img` 是裸磁盘镜像，`dd` 写入 U 盘即可在普通 PC 上从 BIOS 启动；同一份镜像也能在 QEMU(x86_64) 里跑。
 
 ```
-当前阶段（Stage1.8.3）：真 Windows PE32+ 程序调 Win32 API 并输出成功
+当前阶段（Stage1.8.4）：标准 mingw 程序（普通 main() + printf）在 FhOS 上直接跑出正确输出
 已具备：长模式内核 + 进程对象 + 调度 + SYSCALL/SYSRET 与 Nt* 路由 + PCI/AHCI(SATA DMA 读/写)
         + VFS/FAT32 读写（ls / cat / write 真读写真盘）+ 用户段/TSS + ring3 调用 + 每进程独立 PML4
         + 4 个 ring3 进程同队列轮转、切换时换 CR3 与 TSS.RSP0 + PE32+ 映像从 FAT32 装载后 ring3 执行
         + 用户堆按需分页（heap 命令：8MB 窗口、8192 次缺页逐页补）+ PE 映像 32MB 窗口逐页铺开
         + PE 导入表解析 + 用户态 stub 页 + 最小 Win32 ABI（KERNEL32 9 个符号），
           mingw-w64 交叉编译的真 hello.exe 在 FhOS 上跑起来并打出中文/英文输出
+        + 用户态 CRT 支撑库 fhcrt（49 个导出符号：__tmainCRTStartup 链路所需的 msvcrt/KERNEL32
+          全解析）+ TEB/TLS（NT_TIB 布局 + GS base）+ 按值传字符 syscall，
+          标准 `#include <stdio.h>` + 普通 `main()` 的程序不写 `_start` 也能跑，printf 真出字
         + 内核态 TCB 由调度器持有、命令等待循环每轮强制回内核页表并加看门狗（user→mp→heap→pe 连续跑不再卡死）
         + 2MB 块按 2MB 归还、内核栈整块（4 页）回收，消除分配记账错配
         + GitHub Actions CI（每次 push 自动构建 + 214 项离线校验 + 产物 artifact）
-尚不包含：msvcrt/CRT 启动、重定位（固定基址装载）、图形界面、SMP（后续阶段）
+尚不包含：重定位（仍要求固定基址装载）、图形界面、SMP（后续阶段）；fhcrt 只覆盖整数/字符串格式化，无浮点
 ```
 
 ## 分层架构
@@ -252,12 +255,26 @@ python3 tools/fhrpc_client.py --port /tmp/fhos.in ping
 - **全部运行时代码至今未在真实 CPU/QEMU 上跑过**：宿主单元测试只覆盖页表结构、段描述符、物理页分配这些可以脱离硬件验证的部分；`iretq` 进 ring3、TSS 栈切换、AHCI DMA、FAT 解析仍需真机确认。
 - **AHCI 驱动已接通，但未经真机验证**：链路（PCI 定位 → ABAR 映射 → HBA 复位 → 端口初始化 → IDENTIFY → DMA 读）完整，离线只做到协议字节级校验；真机首次运行仍需确认控制器位置、ABAR 映射与端口就绪。
 - **只支持 AHCI(SATA)**：PATA(IDE) 与 NVMe 未实现。
-- **FAT32 只读**：能挂载并读文件，但无写入、无 LFN 长文件名，路径仅根目录 8.3 短名；只接受 512 字节扇区。
+- **FAT32**：已支持写入（1.8.1），仍无 LFN 长文件名，路径仅根目录 8.3 短名；只接受 512 字节扇区。
 - 卷必须是 FAT32；遇到 GPT/NTFS/无签名的扇区会被明确拒绝挂载并打印返回码，不会把垃圾数据当作文件系统解析。
 - 内核主栈固定在 0x5D000；线程栈由 PMM 逐页分配。
 - 串口是唯一外部通道；新主板需要 USB 转 TTL 模块接 COM 针脚。
 
 ## 下一步
 
-见 `docs/开发路线.md`。Stage1.5 已把 ring3 用户态隔离打通（用户程序在 CPL=3 跑、int 0x80 回调内核）。
-下一步优先级：**真机/QEMU 实测镜像**（这是目前最大的空白），然后每进程独立页表 + CR3 切换，再进 Stage2 的 PE 加载器。
+见 `docs/开发路线.md`。截至 Stage1.8.4：
+- 引导链、64 位长模式、进程/线程调度、每进程独立 PML4、AHCI 读写盘、FAT32 读写、
+  ring3 隔离、PE32+ 装载 + 导入回填、用户态 CRT（fhcrt）全部已在 QEMU 11.2.0 实测跑通。
+- 下一步优先级：
+  1. **任意 ImageBase 装载**（解析 `.reloc` 做基址搬迁）—— 摘掉"编译时必须带 `-Wl,--image-base`"的约束，
+     让程序"零参数直接编、直接丢进 FAT32 卷、直接跑"；
+  2. fhcrt 补文件 I/O 与浮点格式化；
+  3. 再进 Stage2 的 Windows 应用兼容广度（更多 DLL 符号）。
+
+## 常见问题：能不能直接装到电脑/U 盘上
+
+可以，但当前阶段**不建议当日常系统用**：
+- 镜像 `build/fhos.img` 是裸磁盘镜像，`dd` 写到 U 盘即可从 BIOS 启动（Legacy BIOS，UEFI 需开 CSM）；
+- 它目前只是**内核 + 最小用户态**：能跑圆环 3 程序、能读写 FAT32、能打印，但没有图形界面、
+  没有文件管理器、没有网络，**不能替代 Windows**；
+- 想验证又不想动真盘，用 QEMU 最安全（命令见上文"构建"）。

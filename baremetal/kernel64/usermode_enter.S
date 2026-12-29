@@ -47,6 +47,13 @@ usermode_run:
     movw   %ax, %fs
     movw   %ax, %gs
 
+    /* 恢复 GS base：movw   %gs 会把 base 清成 GDT 里的 0，MSR 才是真正生效值 */
+    movq g_user_gs_base(%rip), %rax
+    movq %rax, %rdx
+    shrq $32, %rdx
+    movl $0xC0000101, %ecx
+    wrmsr
+
     /* 清通用寄存器，不把内核数据泄漏给用户态 */
     xorq   %rax, %rax
     xorq   %rbx, %rbx

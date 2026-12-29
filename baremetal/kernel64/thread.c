@@ -10,6 +10,17 @@
 #include "proc.h"
 #include "syscall.h"
 
+/* 写 MSR（syscall.c 里的那份是 static，这里要独立一份） */
+/* 回 ring3 前要恢复的 GS 基址。长模式下 movw %gs 会用 GDT 描述符的 base(0)
+ * 覆盖 IA32_GS_BASE，所以 wrmsr 必须放在设置段选择子之后，只能由汇编在
+ * iretq 前一步做，C 侧只负责把值算好放在这里。 */
+u64 g_user_gs_base = 0;
+
+static void sched_wrmsr(u32 msr, u64 v)
+{
+    __asm__ volatile("wrmsr" : : "c"(msr), "a"((u32)v), "d"((u32)(v >> 32)));
+}
+
 extern void user_thread_stub(void);
 extern void umsched_thread_died(void);
 
@@ -322,7 +333,16 @@ static void sched_switch(struct thread *prev, struct thread *next)
      * 切到用户线程时仍返回 kmain 的进程，导致内核里按"当前进程"取
      * pml4 的地方（如 Win32 WriteFile 读用户缓冲区）拿到别人的页表，
      * 表现为合法的用户地址读不到，Win32 API 静默返回失败。 */
-    if (next->proc) proc_set_current(next->proc);
+    if (next->proc) {
+        proc_set_current(next->proc);
+        g_user_gs_base = next->proc->teb;
+        /* Stage1.8.4：GS 基址是 MSR，不随 CR3 走，必须跟着进程一起切。
+         * 用户态靠它访问 TEB（%gs:0x30 就是 TEB.Self）。 */
+        sched_wrmsr(0xC0000101u, next->proc->teb);
+    } else {
+        g_user_gs_base = 0;
+        sched_wrmsr(0xC0000101u, 0);
+    }
     switch_to(prev, next);
 }
 

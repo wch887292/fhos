@@ -24,6 +24,14 @@
 #define SYS_W32_GETPID       15   /* GetCurrentProcessId */
 #define SYS_W32_CLOSEHANDLE  16
 
+/* Stage1.8.4：fhcrt（用户态 CRT 支撑库）的内核后端。
+ * 这些号只由 fhcrt 自己的代码用 int 0x80 发起，普通程序接触不到。 */
+#define SYS_FC_WRITE 40    /* rdi=buf, rsi=len -> 写控制台 + 串口 */
+#define SYS_FC_BRK   41    /* rdi=need -> 新分配的堆块起点（已映射、已清零），0 = 失败 */
+#define SYS_FC_EXIT  42    /* rdi=code -> 线程退出，不返回 */
+#define SYS_FC_TICKS 43
+#define SYS_FC_PUTCH 44    /* -> 开机以来的毫秒数 */
+
 void syscall_init(void);
 
 /* SYSCALL 指令不切换栈，进入内核前必须预置一个内核栈顶 */

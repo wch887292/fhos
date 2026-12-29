@@ -96,6 +96,10 @@ int usermode_start(void)
 
     *(u64 *)((u8 *)stack_pa + PAGE_2M - 8) = 0;   /* mode=0：内核写在栈顶前一格 */
     kuser_clean_exit = 0;
+    /* 独占式进 ring3 不经过 sched_switch，这里自己清掉残留的 GS 基址，
+     * 免得沿用上一个进程的 TEB 指针。 */
+    extern u64 g_user_gs_base;
+    g_user_gs_base = 0;
     rc = usermode_run(root, USER_CODE_VADDR, USER_STACK_TOP - 8);
 
     /* --- 只有用户进程异常终止才会回到这里 --- */
