@@ -1,5 +1,7 @@
 # FhOS 64-bit
 
+[![ci](https://github.com/wch887292/fhos/actions/workflows/ci.yml/badge.svg)](https://github.com/wch887292/fhos/actions/workflows/ci.yml)
+
 独立自研的 **x86-64 操作系统内核**，不依赖 Linux、不依赖 ReactOS，也不需要 GRUB —— 引导器是自己写的 512 字节 MBR + 32 位早期引导。
 
 内核主体全部运行在 **64 位长模式（Long Mode）**：64 位数据模型、四级页表、64 位中断门、64 位物理地址与帧号。引导链中的 16 位实模式 / 32 位保护模式只是 x86-64 硬件规定的启动过渡路径（任何 x86-64 系统都要经历），进入长模式后即不再返回 32 位。
