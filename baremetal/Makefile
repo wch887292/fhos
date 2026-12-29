@@ -63,7 +63,8 @@ KERNEL64_OBJS := $(patsubst %.S,$(BUILD)/%.o,$(KERNEL64_S)) \
 
 .PHONY: all clean check
 
-all: $(BUILD)/fhos.img
+# 默认目标带上 PE 测试映像：CI（干净克隆、无 build/）也能直接 `make && make check` 通过
+all: $(BUILD)/fhos.img $(BUILD)/EXEC.EXE
 
 # ---------- MBR ----------
 $(BUILD)/mbr.bin: boot/mbr.S | $(BUILD)
