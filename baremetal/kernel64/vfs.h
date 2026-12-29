@@ -27,12 +27,19 @@ struct file {
 
 /* 块设备读取（blk.c，AHCI 驱动占位） */
 int  blk_read(u64 sector, void *buf, u32 count);
+int  blk_write(u64 sector, const void *buf, u32 count);
+int  blk_flush(void);
 
 /* FAT32 卷挂载（fat32.c） */
 int  fat32_mount(void);
 int  fat32_mounted(void);
 void fat32_list_root_console(void);   /* 控制台列根目录（诊断用） */
 u32  fat32_root_cluster(void);
+
+/* 写路径（Stage1.8.1）：新建或覆盖一个根目录文件并落盘
+ * 返回 0 成功；<0 失败（-1 未挂载 / -2 空间不足 / -3 目录满 / -4 IO 错） */
+int  fat32_write_file(const char *name, const u8 *data, u32 len);
+int  fat32_write_file_console(const char *name, const char *text);
 
 /* VFS 接口：返回 fd 号，失败返回负数 */
 int  vfs_open(const char *path, u32 mode);

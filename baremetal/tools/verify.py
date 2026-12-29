@@ -657,7 +657,8 @@ def check_stage17(base):
     check("S1.7 PE 节按 VirtualAddress 铺开并清尾", "memset(dst + va + off" in pe)
     check("S1.7 PE ImageBase 固定 0x8000000000", "PE_IMAGE_VADDR" in pe)
     check("S1.7 kmain 有 mp 与 pe 命令", '"mp"' in kmain and '"pe"' in kmain)
-    check("S1.7 banner 标 Stage1.7", "Stage1.7" in kmain)
+    check("S1.7 banner 标 Stage1.7+（含 1.8.x 迭代）",
+          "Stage1.7" in kmain or "Stage1.8" in kmain)
 
     # PE 测试映像结构：MZ / PE\0\0 / AMD64 / PE32+ / ImageBase
     exe = os.path.join(base, "build/EXEC.EXE")
@@ -674,6 +675,38 @@ def check_stage17(base):
               d[opt + 240:opt + 245] == b".text", "")
     except Exception as ex:
         check("S1.7 EXEC.EXE 存在且可解析", False, str(ex)[:60])
+
+
+def check_stage181(base):
+    """Stage1.8.1：可写文件系统（写路径 + FLUSH + 重启持久化）静态自检"""
+    def src(rel):
+        try:
+            return open(os.path.join(base, rel), encoding="utf-8").read()
+        except Exception:
+            return ""
+
+    ahci, blk = src("kernel64/ahci.c"), src("kernel64/blk.c")
+    fat, vh, kmain = src("kernel64/fat32.c"), src("kernel64/vfs.h"), src("kernel64/kmain64.c")
+
+    check("S1.8.1 AHCI 写命令 0x35 WRITE DMA EXT",
+          "ATA_WRITE_DMA_EXT 0x35" in ahci and "ATA_WRITE_DMA_EXT" in ahci)
+    check("S1.8.1 读/写共用 DMA 下发函数（单一实现）",
+          "static int do_dma(u32 port" in ahci and "do_dma_read" not in ahci)
+    check("S1.8.1 写完发 FLUSH CACHE EXT 0xEA",
+          "ATA_FLUSH_CACHE_EXT 0xEA" in ahci and "int ahci_flush(void)" in ahci)
+    check("S1.8.1 块层提供写与 flush",
+          "int blk_write(" in blk and "int blk_flush(" in blk)
+    check("S1.8.1 FAT32 写前先清零新簇", "static int zero_cluster" in fat)
+    check("S1.8.1 FAT 两份同步写", "for (f = 0; f < vol.num_fats; f++)" in fat)
+    check("S1.8.1 目录满了会扩链", "目录链已满：追加一个新簇" in fat)
+    check("S1.8.1 覆盖写先定位原槽位并回收旧链",
+          "dir_find_named_slot" in fat and "free_chain" in fat)
+    check("S1.8.1 目录项簇号/大小按规范偏移写入",
+          "e[0x14] = (u8)((cluster >> 16) & 0xFF)" in fat and "wr32(e + 0x1C, size)" in fat)
+    check("S1.8.1 写后立即 flush", "blk_flush();" in fat)
+    check("S1.8.1 vfs.h 暴露写接口",
+          "fat32_write_file" in vh and "fat32_write_file_console" in vh)
+    check("S1.8.1 控制台 write 命令", '"write "' in kmain)
 
 
 def main():
@@ -706,10 +739,11 @@ def main():
     check_stage16(base)
     check_user_prog(base)
     check_stage17(base)
+    check_stage181(base)
     check_hosttests(base)
 
     print("=" * 62)
-    print("FhOS Stage1.7 验证（AHCI + 多进程 CR3 + PE 装载）")
+    print("FhOS Stage1.8.1 验证（可写文件系统 + 多进程 + PE）")
     print("=" * 62)
     passed = 0
     for name, ok, detail in results:

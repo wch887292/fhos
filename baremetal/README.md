@@ -7,11 +7,12 @@
 构建产物 `build/fhos.img` 是裸磁盘镜像，`dd` 写入 U 盘即可在普通 PC 上从 BIOS 启动；同一份镜像也能在 QEMU(x86_64) 里跑。
 
 ```
-当前阶段（Stage1.7）：AHCI 真机读盘 + 多进程并发（调度器切 CR3）+ PE32+ 装载器
-已具备：长模式内核 + 进程对象 + 调度 + SYSCALL/SYSRET 与 Nt* 路由 + PCI/AHCI(SATA DMA)
-        + VFS/FAT32 只读（ls / cat 真读盘上文件）+ 用户段/TSS + ring3 调用 + 每进程独立 PML4
+当前阶段（Stage1.8.1）：可写 FAT32（块层回写 + FLUSH 落盘，重启后数据仍在）
+已具备：长模式内核 + 进程对象 + 调度 + SYSCALL/SYSRET 与 Nt* 路由 + PCI/AHCI(SATA DMA 读/写)
+        + VFS/FAT32 读写（ls / cat / write 真读写真盘）+ 用户段/TSS + ring3 调用 + 每进程独立 PML4
         + 4 个 ring3 进程同队列轮转、切换时换 CR3 与 TSS.RSP0 + PE32+ 映像从 FAT32 装载后 ring3 执行
-尚不包含：PE 导入表/重定位与 Windows API 层、可写文件系统、图形界面、SMP（后续阶段）
+        + GitHub Actions CI（每次 push 自动构建 + 175 项离线校验 + 产物 artifact）
+尚不包含：PE 导入表/重定位与 Windows API 层、按需分页/用户态堆、图形界面、SMP（后续阶段）
 ```
 
 ## 分层架构

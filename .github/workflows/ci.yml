@@ -1,0 +1,44 @@
+name: ci
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  baremetal-build:
+    name: 构建 + 离线校验（baremetal）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装工具链
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential gcc-multilib python3
+
+      - name: 版本信息
+        run: |
+          gcc --version | head -1
+          ld --version | head -1
+          python3 --version
+
+      - name: 构建内核镜像
+        working-directory: baremetal
+        run: make
+
+      - name: 离线校验 + 宿主单元测试
+        working-directory: baremetal
+        run: make check
+
+      - name: 产物摘要
+        working-directory: baremetal
+        run: |
+          ls -l build/fhos.img build/kernel64.bin
+          md5sum build/fhos.img
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fhos-img
+          path: baremetal/build/fhos.img
+          retention-days: 14

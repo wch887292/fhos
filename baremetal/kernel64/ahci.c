@@ -55,6 +55,8 @@
 
 /* ATA 命令 */
 #define ATA_READ_DMA_EXT  0x25
+#define ATA_WRITE_DMA_EXT 0x35
+#define ATA_FLUSH_CACHE_EXT 0xEA
 #define ATA_IDENTIFY      0xEC
 
 #define MAX_PORTS 32
@@ -172,8 +174,11 @@ static void build_cfis(u8 *fis, u8 cmd, u64 lba, u16 count)
     fis[15] = 0;
 }
 
-/* 下发一条 DMA 读命令并等待完成 */
-static int do_dma_read(u32 port, u64 lba, void *buf, u16 count)
+/* 下发一条 DMA 命令（读 / 写共用）并等待完成。
+ * 读用 0x25 READ DMA EXT，写用 0x35 WRITE DMA EXT：
+ * 两者命令表结构一致，只差 CFIS 的命令字，所以合成一个函数，
+ * 避免 future 里读写两套代码各自漂移。 */
+static int do_dma(u32 port, u64 lba, void *buf, u16 count, u8 cmd)
 {
     struct ahci_cmd_hdr *h;
     struct ahci_prdt *prd;
@@ -202,7 +207,7 @@ static int do_dma_read(u32 port, u64 lba, void *buf, u16 count)
     h->ctbau  = (u32)(dma_phys(cmdtbl) >> 32);
 
     /* 命令表：CFIS + PRDT */
-    build_cfis(cmdtbl, ATA_READ_DMA_EXT, lba, count);
+    build_cfis(cmdtbl, cmd, lba, count);
     prd = (struct ahci_prdt *)(cmdtbl + 0x80);
     memset(prd, 0, sizeof(*prd));
     prd->dba  = (u32)dma_phys(buf);
@@ -397,10 +402,69 @@ int ahci_read(u64 lba, void *buf, u32 count)
         u32 chunk = count - done;
         int rc;
         if (chunk > 128) chunk = 128;
-        rc = do_dma_read((u32)active_port,
+        rc = do_dma((u32)active_port,
                          lba + done,
                          (u8 *)buf + (u64)done * AHCI_SECTOR_SIZE,
-                         (u16)chunk);
+                         (u16)chunk, ATA_READ_DMA_EXT);
+        if (rc != 0) return rc;
+        done += chunk;
+    }
+    return 0;
+}
+
+/* ---------- 对外写接口（Stage1.8.1） ---------- */
+
+/* 刷新设备写缓存：WRITE DMA EXT 完成后数据可能还在盘缓存里，
+ * 掉电就丢。要想"重启后还能读到"，写完必须发 FLUSH CACHE EXT。 */
+int ahci_flush(void)
+{
+    u32 port = (u32)active_port;
+    struct ahci_cmd_hdr *h;
+    u32 spin;
+
+    if (active_port < 0) return -1;
+
+    if (wait_bits(&PORT_R(port, P_CMD), CMD_CR, CMD_CR, 20000000u) != 0) return -5;
+    if (wait_bits(&PORT_R(port, P_CI), 0xFFFFFFFFu, 0, 20000000u) != 0) return -9;
+
+    PORT_R(port, P_IS) = 0xFFFFFFFFu;
+
+    h = &cmdlist[0];
+    memset(h, 0, sizeof(*h));
+    h->flags = 5;
+    h->prdtl = 0;                            /* 无数据传输 */
+    h->ctba  = (u32)dma_phys(cmdtbl);
+    h->ctbau = (u32)(dma_phys(cmdtbl) >> 32);
+    build_cfis(cmdtbl, ATA_FLUSH_CACHE_EXT, 0, 0);
+
+    barrier();
+    PORT_R(port, P_CI) = 1;
+    barrier();
+
+    spin = 200000000u;
+    while (spin--) {
+        if ((PORT_R(port, P_CI) & 1u) == 0) break;
+    }
+    PORT_R(port, P_IS) = 0xFFFFFFFFu;
+    return spin ? 0 : -7;
+}
+
+int ahci_write(u64 lba, const void *buf, u32 count)
+{
+    u32 done = 0;
+
+    if (active_port < 0) return -1;
+    if (!count) return 0;
+    if (dev_sectors && lba + count > dev_sectors) return -2;
+
+    while (done < count) {
+        u32 chunk = count - done;
+        int rc;
+        if (chunk > 128) chunk = 128;
+        rc = do_dma((u32)active_port,
+                    lba + done,
+                    (void *)((const u8 *)buf + (u64)done * AHCI_SECTOR_SIZE),
+                    (u16)chunk, ATA_WRITE_DMA_EXT);
         if (rc != 0) return rc;
         done += chunk;
     }

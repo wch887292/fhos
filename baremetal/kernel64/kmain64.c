@@ -39,8 +39,8 @@ static void print_banner(void)
 {
     console_set_color(0x0B, 0x00);
     console_puts("============================================================\n");
-    console_puts("   FhOS 0.1.0  (Stage1.7)   64-bit LONG MODE\n");
-    console_puts("   Independent Kernel | x86-64 | AHCI Storage | Multi-Process CR3 Switch\n");
+    console_puts("   FhOS 0.1.1  (Stage1.8.1) 64-bit LONG MODE\n");
+    console_puts("   Independent Kernel | x86-64 | Writable FAT32 | Multi-Process CR3 Switch\n");
     console_puts("============================================================\n");
     console_set_color(0x0F, 0x00);
 }
@@ -90,6 +90,7 @@ static void do_command(const char *cmd)
         console_puts("  mp    - 4 concurrent ring3 processes, scheduler switches CR3\n");
         console_puts("  pe    - load EXEC.EXE (PE32+ image) from FAT32, run at ring3\n");
         console_puts("  ls    - list root directory of the mounted FAT32 volume\n");
+        console_puts("  write <NAME> <TEXT> - create/overwrite a file, flushed to disk\n");
         console_puts("  cat <NAME> - dump a file from the mounted volume\n");
     } else if (strcmp(cmd, "user") == 0) {
         int rc;
@@ -103,6 +104,23 @@ static void do_command(const char *cmd)
         console_puts("starting concurrent ring3 processes...\n");
         rc = umsched_demo();
         if (rc != 0) console_printf("umsched_demo failed: %d\n", rc);
+    } else if (strncmp(cmd, "write ", 6) == 0) {
+        /* write <NAME> <TEXT...>：新建或覆盖根目录文件并落盘 */
+        char fname[16];
+        u32 i = 0;
+        const char *rest = cmd + 6;
+        const char *p = rest;
+
+        if (!fat32_mounted()) { console_puts("write: no filesystem mounted\n"); return; }
+        while (*p && *p != ' ' && i < sizeof(fname) - 1) {
+            char ch = *p++;
+            if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+            fname[i++] = ch;
+        }
+        fname[i] = 0;
+        while (*p == ' ') p++;
+        if (i == 0) { console_puts("usage: write <NAME> <TEXT>\n"); return; }
+        fat32_write_file_console(fname, p);
     } else if (strcmp(cmd, "pe") == 0) {
         int rc;
         console_puts("loading EXEC.EXE (PE32+) from FAT32 volume...\n");
