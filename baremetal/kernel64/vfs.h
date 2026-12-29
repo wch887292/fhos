@@ -1,0 +1,44 @@
+#ifndef FHOS_VFS_H
+#define FHOS_VFS_H
+
+#include "kernel.h"
+
+#define VFS_NAME_MAX 28
+#define VFS_MAX_OPEN 16
+
+enum vnode_type { VNODE_NONE = 0, VNODE_FILE, VNODE_DIR };
+enum vfs_mode { VFS_READ = 1, VFS_WRITE = 2 };
+
+struct vnode {
+    enum vnode_type type;
+    char name[VFS_NAME_MAX];
+    u64  size;
+    u32  start_cluster;
+    u32  parent_cluster;
+    void *fs_data;              /* 挂载点私有数据（FAT32 卷指针等） */
+};
+
+struct file {
+    int used;
+    struct vnode *node;
+    u64  offset;
+    u32  mode;
+};
+
+/* 块设备读取（blk.c，AHCI 驱动占位） */
+int  blk_read(u64 sector, void *buf, u32 count);
+
+/* FAT32 卷挂载（fat32.c） */
+int  fat32_mount(void);
+int  fat32_mounted(void);
+void fat32_list_root_console(void);   /* 控制台列根目录（诊断用） */
+u32  fat32_root_cluster(void);
+
+/* VFS 接口：返回 fd 号，失败返回负数 */
+int  vfs_open(const char *path, u32 mode);
+int  vfs_read(int fd, void *buf, u32 len);
+int  vfs_seek(int fd, u64 offset);
+int  vfs_close(int fd);
+u64  vfs_size(int fd);
+
+#endif

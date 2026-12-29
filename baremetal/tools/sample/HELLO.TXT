@@ -1,0 +1,4 @@
+Hello from FhOS!
+This file lives on a real FAT32 volume, read through:
+  AHCI (SATA DMA) -> block layer -> FAT32 cluster chain -> VFS fd.
+If you can read this, the storage stack is genuinely wired up.

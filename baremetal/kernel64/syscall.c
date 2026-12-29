@@ -1,0 +1,156 @@
+/* ============================================================
+ * 系统调用初始化与 Nt* 路由表
+ * - 配置 EFER.SCE、LSTAR/STAR MSR
+ * - 按调用号查表分发到 Nt* 桩函数
+ * ============================================================ */
+
+#include "syscall.h"
+#include "usermode.h"
+#include "proc.h"
+#include "thread.h"
+
+extern void syscall_entry(void);
+
+/* ---------- MSR 读写 ---------- */
+
+static u64 rdmsr(u32 msr)
+{
+    u32 lo, hi;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((u64)hi << 32) | (u64)lo;
+}
+
+static void wrmsr(u32 msr, u64 v)
+{
+    u32 lo = (u32)v;
+    u32 hi = (u32)(v >> 32);
+    __asm__ volatile("wrmsr" : : "c"(msr), "a"(lo), "d"(hi));
+}
+
+/* ---------- Nt* 桩函数（骨架） ---------- */
+
+typedef u64 (*sys_fn)(u64, u64, u64, u64, u64);
+
+static u64 nt_nop(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    return 0;
+}
+
+static u64 nt_get_pid(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    struct process *p = proc_current();
+    return p ? p->pid : 0;
+}
+
+static u64 nt_yield(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    schedule();
+    return 0;
+}
+
+static u64 nt_thread_exit(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    thread_exit();
+    return 0;
+}
+
+static u64 nt_read_file(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    return (u64)-1;            /* 待 Stage1.3 后续接 VFS */
+}
+
+static u64 nt_write_file(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    return (u64)-1;            /* 只读骨架，写入留后续阶段 */
+}
+
+/* 打印一段用户态字符串。来源是不可信的用户地址，先做边界保护。 */
+static u64 nt_log(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    const char *s = (const char *)a;
+    char buf[160];
+    u32 i = 0;
+
+    (void)b; (void)c; (void)d; (void)e;
+
+    if (!s) return (u64)-1;
+    /* 拒绝明显越界的地址：用户段限定在 [USER_CODE_VADDR, USER_STACK_TOP) */
+    if ((u64)s < USER_CODE_VADDR || (u64)s >= USER_STACK_TOP) return (u64)-1;
+
+    /* 前缀标出 pid/tid：并发进程的日志才会分得清谁是谁 */
+    {
+        struct process *p = proc_current();
+        struct thread *t = current_thread();
+        console_printf("[pid=%u tid=%u] ",
+                       (u32)(p ? p->pid : 0), (u32)(t ? t->tid : 0));
+    }
+
+    while (i < sizeof(buf) - 1) {
+        char ch = s[i];
+        if (ch == 0) break;
+        buf[i++] = ch;
+    }
+    buf[i] = 0;
+    console_puts(buf);
+    return i;
+}
+
+/* ---------- 路由表 ---------- */
+
+static sys_fn sys_table[] = {
+    [SYS_NOP]         = nt_nop,
+    [SYS_GET_PID]     = nt_get_pid,
+    [SYS_YIELD]       = nt_yield,
+    [SYS_THREAD_EXIT] = nt_thread_exit,
+    [SYS_READ_FILE]   = nt_read_file,
+    [SYS_WRITE_FILE]  = nt_write_file,
+    [SYS_LOG]         = nt_log,
+};
+
+#define SYS_COUNT (sizeof(sys_table) / sizeof(sys_table[0]))
+
+u64 syscall_dispatch(u64 nr, u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    if (nr >= SYS_COUNT || sys_table[nr] == 0) return (u64)-1;
+    return sys_table[nr](a, b, c, d, e);
+}
+
+/* ---------- 初始化 ---------- */
+
+/* SYSCALL 入口用：内核栈顶与用户栈暂存（syscall_entry.S 直接访问） */
+u64 g_syscall_kernel_rsp = 0;
+u64 g_syscall_user_rsp   = 0;
+
+void syscall_set_kernel_stack(u64 top)
+{
+    g_syscall_kernel_rsp = top;
+}
+
+void syscall_init(void)
+{
+    u64 efer = rdmsr(0xC0000080);          /* EFER */
+    u64 star;
+
+    efer |= 1ULL;                          /* EFER.SCE（系统调用使能） */
+    wrmsr(0xC0000080, efer);
+
+    /* FMASK：SYSCALL 进入内核时自动清掉这些标志位
+     * bit9=IF（否则内核代码里会来中断）、bit10=DF、bit8=TF */
+    wrmsr(0xC0000084, 0x700ULL);
+
+    /* STAR 选择子布局（配合 GDT 顺序：0x08 内核CS/0x10 内核DS
+     * 0x18 用户DS/0x20 用户CS）：
+     *   [47:32] = SYSCALL 进入后的 CS（SS 自动取 +8）
+     *   [63:48] = SYSRET 的基础值，硬件算 CS=base+16、SS=base+8
+     * 因此 base=0x10 得到 CS=0x20|3=0x23、SS=0x18|3=0x1B */
+    star = ((u64)0x10 << 48) | ((u64)0x08 << 32);
+    wrmsr(0xC0000081, star);
+
+    wrmsr(0xC0000082, (u64)syscall_entry); /* LSTAR：64 位入口 */
+}

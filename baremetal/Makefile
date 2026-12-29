@@ -1,0 +1,163 @@
+# ============================================================
+# FhOS Stage1.1 构建脚本
+# 产物：build/fhos.img（裸磁盘镜像，dd 写 U 盘启动）
+# 依赖：gcc(支持 -m32/-m64)、ld、objcopy、python3
+# ============================================================
+
+CC       := gcc
+LD       := ld
+OBJCOPY  := objcopy
+PYTHON   := python3
+
+BUILD    := build
+
+# ---- 磁盘布局（LBA，512B/扇区） ----
+STAGE2_SECTORS  := 31
+BOOT32_LBA      := 32
+BOOT32_SECTORS  := 96
+BOOT32_MAX_KB   := 48
+KERNEL64_LBA    := 128
+KERNEL64_SECTORS := 512
+KERNEL64_MAX_KB  := 256
+
+# ---- 编译标志 ----
+CFLAGS32 := -m32 \
+    -ffreestanding -fno-pie -fno-pic -fno-stack-protector \
+    -fno-builtin -fno-asynchronous-unwind-tables \
+    -mno-sse -mno-mmx -mno-80387 \
+    -O2 -Wall -Wextra -std=gnu99 -Iboot32
+
+CFLAGS64 := -m64 \
+    -ffreestanding -fno-pic -fno-pie -fno-stack-protector \
+    -fno-builtin -mno-red-zone -fno-asynchronous-unwind-tables \
+    -mno-sse -mno-mmx \
+    -O2 -Wall -Wextra -std=gnu99 -Ikernel64
+
+# ---- boot32 对象 ----
+BOOT32_S := boot32/entry32.S boot32/longmode.S
+BOOT32_C := boot32/paging.c
+BOOT32_OBJS := $(patsubst %.S,$(BUILD)/%.o,$(BOOT32_S)) \
+               $(patsubst %.c,$(BUILD)/%.o,$(BOOT32_C))
+
+# ---- 用户程序（ring3 测试程序，链接基址 0x8000000000 = PML4[1] 用户槽） ----
+USER_SRC  := user/user_prog.S
+USER_ELF  := $(BUILD)/user_prog.elf
+USER_BIN  := $(BUILD)/user_prog.bin
+USER_BLOB := $(BUILD)/user_prog_blob.o
+
+# ---- kernel64 对象 ----
+KERNEL64_S := kernel64/entry64.S kernel64/isr64.S kernel64/context.S \
+               kernel64/syscall_entry.S kernel64/usermode_enter.S
+KERNEL64_C := kernel64/kmain64.c kernel64/console.c kernel64/serial.c \
+              kernel64/string.c kernel64/gdt.c kernel64/idt.c \
+              kernel64/pic.c kernel64/pit.c kernel64/keyboard.c \
+              kernel64/pmm.c kernel64/paging64.c kernel64/thread.c \
+              kernel64/proc.c \
+              kernel64/pci.c kernel64/ahci.c \
+              kernel64/blk.c kernel64/fat32.c kernel64/vfs.c \
+              kernel64/fhrpc.c kernel64/syscall.c kernel64/usermode.c \
+              kernel64/umsched.c kernel64/pe.c
+KERNEL64_OBJS := $(patsubst %.S,$(BUILD)/%.o,$(KERNEL64_S)) \
+                 $(patsubst %.c,$(BUILD)/%.o,$(KERNEL64_C)) \
+                 $(USER_BLOB)
+
+.PHONY: all clean check
+
+all: $(BUILD)/fhos.img
+
+# ---------- MBR ----------
+$(BUILD)/mbr.bin: boot/mbr.S | $(BUILD)
+	$(CC) -m32 -c -DSTAGE2_SECTORS=$(STAGE2_SECTORS) $< -o $(BUILD)/mbr.o
+	$(LD) -m elf_i386 -Ttext 0x7C00 --oformat binary $(BUILD)/mbr.o -o $@
+	@test $$(stat -c%s $@) -eq 512 || (echo "ERROR: MBR 不是 512 字节"; exit 1)
+	@echo "[ok] mbr.bin  512 bytes"
+
+# ---------- Stage2 ----------
+$(BUILD)/stage2.bin: boot/stage2.S | $(BUILD)
+	$(CC) -m32 -c -DBOOT32_LBA=$(BOOT32_LBA) -DKERNEL64_LBA=$(KERNEL64_LBA) $< -o $(BUILD)/stage2.o
+	$(LD) -m elf_i386 -e pm_entry -Ttext 0x7E00 --oformat binary $(BUILD)/stage2.o -o $@
+	@sz=$$(stat -c%s $@); \
+	 if [ $$sz -gt $$(( $(STAGE2_SECTORS) * 512 )) ]; then \
+	   echo "ERROR: stage2.bin 过大"; exit 1; fi
+	@echo "[ok] stage2.bin $$(stat -c%s $@) bytes"
+
+# ---------- boot32 ----------
+$(BUILD)/boot32/%.o: boot32/%.S
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS32) -c $< -o $@
+
+$(BUILD)/boot32/%.o: boot32/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS32) -c $< -o $@
+
+$(BUILD)/boot32.bin: $(BOOT32_OBJS) boot32/linker.ld
+	$(LD) -m elf_i386 -nostdlib -z noexecstack -T boot32/linker.ld -o $(BUILD)/boot32.elf $(BOOT32_OBJS)
+	$(OBJCOPY) -O binary $(BUILD)/boot32.elf $@
+	@sz=$$(stat -c%s $@); \
+	 if [ $$sz -gt $$(( $(BOOT32_MAX_KB) * 1024 )) ]; then \
+	   echo "ERROR: boot32 超出 $(BOOT32_MAX_KB)KB"; exit 1; fi
+	@echo "[ok] boot32.bin $$(stat -c%s $@) bytes"
+
+# ---------- 用户程序 ----------
+$(USER_BIN): $(USER_SRC) | $(BUILD)
+	$(CC) $(CFLAGS64) -c $< -o $(BUILD)/user_prog.o
+	$(LD) -m elf_x86_64 -nostdlib -z noexecstack \
+	      -Ttext 0x8000000000 -e _start --oformat binary \
+	      -o $@ $(BUILD)/user_prog.o
+	@echo "[ok] user_prog.bin $$(stat -c%s $@) bytes"
+
+$(USER_BLOB): $(USER_BIN)
+	cd $(BUILD) && $(LD) -m elf_x86_64 -r -b binary -o user_prog_blob.o user_prog.bin
+	@echo "[ok] user_prog_blob.o"
+
+# ---------- PE 测试映像（PE32+，ImageBase 0x8000000000） ----------
+PE_CODE := $(BUILD)/pe_prog.bin
+PE_EXE  := $(BUILD)/EXEC.EXE
+
+$(PE_CODE): user/pe_prog.S | $(BUILD)
+	$(CC) $(CFLAGS64) -c $< -o $(BUILD)/pe_prog.o
+	$(LD) -m elf_x86_64 -nostdlib -z noexecstack \
+	      -Ttext 0x1000 -e _start --oformat binary \
+	      -o $@ $(BUILD)/pe_prog.o
+	@echo "[ok] pe_prog.bin $$(stat -c%s $@) bytes"
+
+$(PE_EXE): $(PE_CODE) tools/mkpe.py
+	$(PYTHON) tools/mkpe.py --in $(PE_CODE) --out $@
+
+# ---------- kernel64 ----------
+$(BUILD)/kernel64/%.o: kernel64/%.S
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS64) -c $< -o $@
+
+$(BUILD)/kernel64/%.o: kernel64/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS64) -c $< -o $@
+
+$(BUILD)/kernel64.bin: $(KERNEL64_OBJS) kernel64/linker.ld
+	$(LD) -m elf_x86_64 -nostdlib -z noexecstack -T kernel64/linker.ld -o $(BUILD)/kernel64.elf $(KERNEL64_OBJS)
+	$(OBJCOPY) -O binary $(BUILD)/kernel64.elf $@
+	@sz=$$(stat -c%s $@); \
+	 if [ $$sz -gt $$(( $(KERNEL64_MAX_KB) * 1024 )) ]; then \
+	   echo "ERROR: kernel64 超出 $(KERNEL64_MAX_KB)KB"; exit 1; fi
+	@echo "[ok] kernel64.bin $$(stat -c%s $@) bytes"
+
+# ---------- 镜像 ----------
+$(BUILD)/fhos.img: $(BUILD)/mbr.bin $(BUILD)/stage2.bin $(BUILD)/boot32.bin $(BUILD)/kernel64.bin tools/mkimg.py
+	$(PYTHON) tools/mkimg.py \
+		--mbr $(BUILD)/mbr.bin \
+		--stage2 $(BUILD)/stage2.bin \
+		--boot32 $(BUILD)/boot32.bin \
+		--kernel64 $(BUILD)/kernel64.bin \
+		--stage2-sectors $(STAGE2_SECTORS) \
+		--boot32-sectors $(BOOT32_SECTORS) \
+		--kernel64-sectors $(KERNEL64_SECTORS) \
+		--out $@
+
+$(BUILD):
+	@mkdir -p $(BUILD)
+
+check: $(BUILD)/fhos.img
+	$(PYTHON) tools/verify.py
+
+clean:
+	rm -rf $(BUILD)

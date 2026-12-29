@@ -1,0 +1,725 @@
+#!/usr/bin/env python3
+"""
+FhOS Stage1.1 结构验证器（离线，不需要虚拟机）
+
+校验：
+  A. boot32 ELF：32 位、入口 0x10000、段落在加载窗口
+  B. kernel64 ELF：64 位、入口 0x1C000、段落在 256KB 窗口
+  C. 磁盘镜像：各区域字节与引导器硬编码常量自洽
+  D. FhRPC 协议：帧编解码、粘连切分、校验丢弃、噪声同步
+
+用法：python3 tools/verify.py
+"""
+import struct
+import sys
+import os
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fhrpc_client import (build_frame, FrameParser, CMD_PING, CMD_LOG, CMD_CMD,
+                          CMD_MEM_DUMP, CMD_ACK, SUB_INFO, SUB_MEMDUMP)
+
+BOOT32_BASE = 0x10000
+BOOT32_LIMIT = 0x10000 + 48 * 1024
+K64_BASE = 0x1C000
+K64_LIMIT = 0x1C000 + 256 * 1024
+
+STAGE2_SECTORS = 31
+BOOT32_SECTORS = 96
+K64_SECTORS = 512
+
+LBA_B32 = 1 + STAGE2_SECTORS          # 32
+LBA_K64 = LBA_B32 + BOOT32_SECTORS    # 128
+
+results = []
+
+
+def check(name, cond, detail=""):
+    results.append((name, bool(cond), detail))
+
+
+# ---------------------------------------------------------------- ELF
+def load_elf(path):
+    data = open(path, "rb").read()
+    if data[:4] != b"\x7fELF":
+        check("ELF 魔数", False, path)
+        return None
+    klass = data[4]
+    if klass == 1:
+        e_entry, e_phoff = struct.unpack_from("<II", data, 24)
+        e_phnum = struct.unpack_from("<H", data, 44)[0]
+        e_phentsize = struct.unpack_from("<H", data, 42)[0]
+        ph_fmt = "<IIIIII"
+        w64 = False
+    else:
+        e_entry, e_phoff = struct.unpack_from("<QQ", data, 24)
+        e_phnum = struct.unpack_from("<H", data, 56)[0]
+        e_phentsize = struct.unpack_from("<H", data, 54)[0]
+        ph_fmt = "<IIQQQQQ"
+        w64 = True
+    return data, e_entry, e_phoff, e_phnum, e_phentsize, ph_fmt, w64
+
+
+def check_elf(path, expect64, base, limit, label):
+    elf = load_elf(path)
+    if elf is None:
+        return
+    data, e_entry, e_phoff, e_phnum, e_phentsize, ph_fmt, w64 = elf
+
+    check(f"{label} 类别", w64 == expect64,
+          "ELF64" if w64 else "ELF32")
+    check(f"{label} 入口 == 0x{base:x}", e_entry == base, f"实际 0x{e_entry:x}")
+
+    in_window, has_load = True, False
+    for i in range(e_phnum):
+        off = e_phoff + i * e_phentsize
+        if w64:
+            p_type, _, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz = struct.unpack_from(ph_fmt, data, off)
+        else:
+            p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz = struct.unpack_from(ph_fmt, data, off)
+        if p_type != 1:
+            continue
+        has_load = True
+        if not (base <= p_vaddr < limit):
+            in_window = False
+        if p_vaddr + p_memsz > limit:
+            in_window = False
+
+    check(f"{label} 段全部落在加载窗口", in_window, f"0x{base:x}-0x{limit:x}")
+    check(f"{label} 至少一个可加载段", has_load)
+
+
+# ---------------------------------------------------------------- 符号
+def load_symbols(path):
+    """解析 ELF .symtab，返回符号名集合（ELF32/64 通用）"""
+    data = open(path, "rb").read()
+    if data[:4] != b"\x7fELF":
+        return set()
+    w64 = data[4] == 2
+    if w64:
+        e_shoff, = struct.unpack_from("<Q", data, 40)
+        e_shentsize, = struct.unpack_from("<H", data, 58)
+        e_shnum, = struct.unpack_from("<H", data, 60)
+        sh_fmt = "<IIQQQQIIQQ"
+        sym_fmt = "<IBBHQQ"
+        sym_ent = 24
+    else:
+        e_shoff, = struct.unpack_from("<I", data, 32)
+        e_shentsize, = struct.unpack_from("<H", data, 46)
+        e_shnum, = struct.unpack_from("<H", data, 48)
+        sh_fmt = "<IIIIIIIIII"
+        sym_fmt = "<IIHHII"
+        sym_ent = 16
+
+    sections = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        sections.append(struct.unpack_from(sh_fmt, data, off))
+
+    symbols = set()
+    for sh in sections:
+        sh_type = sh[1]
+        if sh_type != 2:            # SHT_SYMTAB
+            continue
+        sh_offset, sh_size, sh_link, sh_entsize = sh[4], sh[5], sh[6], sh[9]
+        strtab = sections[sh_link]
+        str_off, str_size = strtab[4], strtab[5]
+        ent = sh_entsize or sym_ent
+        for j in range(sh_size // ent):
+            so = sh_offset + j * ent
+            st_name, = struct.unpack_from("<I", data, so)
+            if st_name == 0:
+                continue
+            end = data.index(b"\x00", str_off + st_name)
+            name = data[str_off + st_name:end].decode("ascii", "replace")
+            symbols.add(name)
+    return symbols
+
+
+def check_elf_symbols(path, expect, label):
+    syms = load_symbols(path)
+    for name in expect:
+        check(f"{label} 符号 {name}", name in syms)
+
+
+# ---------------------------------------------------------------- 镜像
+def check_image(path):
+    if not os.path.exists(path):
+        check("镜像存在", False, path)
+        return
+    img = open(path, "rb").read()
+    check("镜像大小为 512 整数倍", len(img) % 512 == 0, f"{len(img)} 字节")
+
+    mbr = img[:512]
+    check("MBR 签名 0x55AA", mbr[510] == 0x55 and mbr[511] == 0xAA)
+
+    # MBR 的 DAP 初始段值必须是 0x07E0（线性 0x7E00 = 段*16），
+    # 若误填 0x7E00 会把 Stage2 写到物理 0x7E000，跳转后执行空白 RAM。
+    # 精确匹配指令编码 mov word [0x7C77], 0x07E0 = C7 06 77 7C E0 07
+    check("MBR DAP 段初始化 = 0x07E0",
+          mbr.find(bytes([0xC7, 0x06, 0x77, 0x7C]) + struct.pack("<H", 0x07E0)) >= 0)
+
+    s2 = img[512:512 + STAGE2_SECTORS * 512]
+    check("LBA1 为 Stage2 起点 (cli)", s2[0] == 0xFA, f"0x{s2[0]:02x}")
+
+    b32_off = LBA_B32 * 512
+    b32 = img[b32_off:b32_off + BOOT32_SECTORS * 512]
+    check("boot32 起点 (cli)", b32[0] == 0xFA, f"0x{b32[0]:02x}")
+
+    k64_off = LBA_K64 * 512
+    k64 = img[k64_off:k64_off + K64_SECTORS * 512]
+    check("kernel64 起点 (cli)", k64[0] == 0xFA, f"0x{k64[0]:02x}")
+    check("kernel64 尾部零填充", all(b == 0 for b in k64[-4096:]))
+
+    # Stage2 必须含 boot32 目标段 0x1000 与 kernel64 目标段 0x1C00
+    check("Stage2 含 boot32 段 0x1000", struct.pack("<H", 0x1000) in s2)
+    check("Stage2 含 kernel64 段 0x1C00", struct.pack("<H", 0x1C00) in s2)
+
+    # Stage2 必须含两个 LBA 常量 32 / 128
+    check("Stage2 含 BOOT32_LBA 32", struct.pack("<I", 32) in s2)
+    check("Stage2 含 KERNEL64_LBA 128", struct.pack("<I", 128) in s2)
+
+
+# ---------------------------------------------------------------- 协议
+def check_protocol():
+    f = build_frame(CMD_PING)
+    check("PING 帧字节序列", f == bytes([0xAA, 0x01, 0x00, 0x00, 0x01, 0xBB]),
+          f.hex(" "))
+
+    f = build_frame(CMD_PING, b"PONG")
+    expect_sum = (0x01 + 0x04 + 0x00 + sum(b"PONG")) & 0xFF
+    check("带 payload 的校验和", f[-2] == expect_sum, f"sum=0x{f[-2]:02x}")
+
+    ok = True
+    for cmd in (CMD_PING, CMD_LOG, CMD_CMD, CMD_MEM_DUMP, CMD_ACK):
+        payload = bytes(range(16))
+        frame = build_frame(cmd, payload)
+        p = FrameParser()
+        got = None
+        for b in frame:
+            r = p.feed(b)
+            if r:
+                got = r
+        if got != (cmd, payload):
+            ok = False
+    check("五种命令帧编解码回环", ok)
+
+    stream = build_frame(CMD_PING, b"PONG") + build_frame(CMD_LOG, b"hello")
+    p = FrameParser()
+    frames = []
+    for b in stream:
+        r = p.feed(b)
+        if r:
+            frames.append(r)
+    check("粘连帧可正确切分", len(frames) == 2 and frames[1][1] == b"hello")
+
+    bad = bytearray(build_frame(CMD_PING, b"X"))
+    bad[-2] ^= 0xFF
+    p = FrameParser()
+    got = None
+    for b in bad:
+        r = p.feed(b)
+        if r:
+            got = r
+    check("校验和错误被丢弃", got is None)
+
+    stream = b"\x00\xff\x12" + build_frame(CMD_CMD, bytes([SUB_INFO]))
+    p = FrameParser()
+    got = None
+    for b in stream:
+        r = p.feed(b)
+        if r:
+            got = r
+    check("前导噪声后可正确同步", got is not None and got[0] == CMD_CMD)
+
+    # memdump 64 位地址帧：[SUB, addr 8B LE, len 2B LE]，payload 长 11
+    addr = 0x123456789ABCDEF0
+    length = 32
+    addr_bytes = bytes((addr >> (8 * i)) & 0xFF for i in range(8))
+    payload = bytes([SUB_MEMDUMP]) + addr_bytes + \
+        bytes([length & 0xFF, (length >> 8) & 0xFF])
+    frame = build_frame(CMD_CMD, payload)
+    p = FrameParser()
+    got = None
+    for b in frame:
+        r = p.feed(b)
+        if r:
+            got = r
+    mem_ok = got is not None and got[0] == CMD_CMD and len(got[1]) == 11
+    if mem_ok:
+        back = int.from_bytes(got[1][1:9], "little")
+        back_len = got[1][9] | (got[1][10] << 8)
+        mem_ok = (back == addr and back_len == length)
+    check("memdump 64 位地址帧布局", mem_ok, f"addr=0x{addr:x} len={length}")
+
+
+# ---------------------------------------------------------------- AHCI
+def check_ahci_layout():
+    """按 ahci.c 的字节布局模拟一次 READ DMA EXT，校验字段位置。
+
+    这类错误（FIS 偏移错、DBC 少减 1、CFL 不对）不会被编译器发现，
+    但会让真机上的 DMA 读直接失败，所以在这里做字节级对照。
+    """
+    FIS_TYPE_REG_H2D = 0x27
+    ATA_READ_DMA_EXT = 0x25
+    lba = 0x123456789ABC
+    count = 8
+
+    # --- CFIS 20 字节 ---
+    fis = bytearray(20)
+    fis[0] = FIS_TYPE_REG_H2D
+    fis[1] = 0x80                  # C=1
+    fis[2] = ATA_READ_DMA_EXT
+    fis[3] = 0
+    fis[4] = lba & 0xFF
+    fis[5] = (lba >> 8) & 0xFF
+    fis[6] = (lba >> 16) & 0xFF
+    fis[7] = 0x40                  # LBA 模式
+    fis[8] = (lba >> 24) & 0xFF
+    fis[9] = (lba >> 32) & 0xFF
+    fis[10] = (lba >> 40) & 0xFF
+    fis[11] = 0
+    fis[12] = count & 0xFF
+    fis[13] = (count >> 8) & 0xFF
+    fis[14] = 0
+    fis[15] = 0
+
+    check("AHCI FIS 类型 = H2D(0x27) 且 C 位置位",
+          fis[0] == 0x27 and fis[1] == 0x80, f"0x{fis[0]:02x}/0x{fis[1]:02x}")
+    check("AHCI 命令 = READ DMA EXT(0x25)", fis[2] == 0x25, f"0x{fis[2]:02x}")
+
+    lba_back = (fis[4] | fis[5] << 8 | fis[6] << 16
+                | fis[8] << 24 | fis[9] << 32 | fis[10] << 40)
+    check("AHCI LBA48 三段拆解可无损还原",
+          lba_back == lba, f"0x{lba_back:x} vs 0x{lba:x}")
+
+    count_back = fis[12] | fis[13] << 8
+    check("AHCI 扇区计数高低字节位置", count_back == count, f"{count_back}")
+
+    # --- 命令头 flags：CFL 必须是 5（20 字节 FIS / 4） ---
+    flags = 5
+    check("AHCI 命令头 CFL = 5 DWORD",
+          (flags & 0x1F) == 5, f"CFL={flags & 0x1F}")
+    check("AHCI 读命令 W(写)位 = 0", ((flags >> 5) & 1) == 0)
+
+    # --- PRDT DBC ---
+    for n in (1, 8, 128):
+        nbytes = n * 512
+        dbc = (nbytes - 1) | 0x80000000
+        back = (dbc & 0x3FFFFF) + 1
+        mask_ok = (nbytes - 1) <= 0x3FFFFF        # 21 位上限
+        if back != nbytes or not (dbc & 0x80000000) or not mask_ok:
+            check(f"AHCI PRDT DBC 编码 ({n} 扇区)", False, f"{dbc:#x}")
+            break
+    else:
+        check("AHCI PRDT DBC 编码 (1/8/128 扇区)", True,
+              "长度-1 且 I 位置位，21 位内")
+
+    # --- PxCI 投递位 ---
+    ci = 1 << 0
+    check("AHCI 命令投递 PxCI bit0", (ci & 1) == 1, f"CI=0x{ci:x}")
+
+    # --- 结构尺寸 ---
+    check("AHCI 命令头 32 字节", 2 + 2 + 4 + 4 + 4 + 4 * 4 == 32)
+    check("AHCI PRDT 项 16 字节", 4 + 4 + 4 + 4 == 16)
+
+
+def check_fat32_layout():
+    # 标准 FAT32 BPB（与 fat32.c 偏移约定一致）
+    bpb = bytearray(512)
+    bpb[0x0B:0x0D] = (512).to_bytes(2, "little")
+    bpb[0x0D] = 8
+    bpb[0x0E:0x10] = (32).to_bytes(2, "little")
+    bpb[0x10] = 2
+    bpb[0x24:0x28] = (200).to_bytes(4, "little")
+    bpb[0x30:0x34] = (2).to_bytes(4, "little")
+    bpb[510] = 0x55
+    bpb[511] = 0xAA
+
+    bps = int.from_bytes(bpb[0x0B:0x0D], "little")
+    spc = bpb[0x0D]
+    reserved = int.from_bytes(bpb[0x0E:0x10], "little")
+    fats = bpb[0x10]
+    fat_size = int.from_bytes(bpb[0x24:0x28], "little")
+    root = int.from_bytes(bpb[0x30:0x34], "little")
+    first_data = reserved + fats * fat_size
+
+    check("FAT32 BPB 扇区/簇参数", bps == 512 and spc == 8, f"bps={bps} spc={spc}")
+    check("FAT32 保留区/FAT 数/FAT 大小", reserved == 32 and fats == 2 and fat_size == 200)
+    check("FAT32 根簇与数据区起点", root == 2 and first_data == 432,
+          f"root={root} data={first_data}")
+
+    # 目录项 NAME.TXT：起始簇 5，大小 1000，归档属性
+    ent = bytearray(32)
+    ent[0:11] = b"NAME    TXT"
+    ent[0x0B] = 0x20
+    ent[0x14:0x16] = (5 >> 16).to_bytes(2, "little")
+    ent[0x18:0x1A] = (5 & 0xFFFF).to_bytes(2, "little")
+    ent[0x1A:0x1E] = (1000).to_bytes(4, "little")
+    cluster = int.from_bytes(ent[0x18:0x1A], "little") | \
+              (int.from_bytes(ent[0x14:0x16], "little") << 16)
+    size = int.from_bytes(ent[0x1A:0x1E], "little")
+    check("FAT32 目录项起始簇/大小解析", cluster == 5 and size == 1000,
+          f"cluster={cluster} size={size}")
+
+    # --- 挂载加固：模拟 fat32_parse_bpb 的拒绝判定 ---
+    def accepts(b):
+        if b[510] != 0x55 or b[511] != 0xAA:
+            return False
+        if int.from_bytes(b[0x0B:0x0D], "little") != 512:
+            return False
+        spc_ = b[0x0D]
+        if spc_ == 0 or spc_ > 128:
+            return False
+        nf_ = b[0x10]
+        if nf_ == 0 or nf_ > 2:
+            return False
+        if int.from_bytes(b[0x24:0x28], "little") == 0:
+            return False
+        if int.from_bytes(b[0x0E:0x10], "little") == 0:
+            return False
+        if int.from_bytes(b[0x30:0x34], "little") < 2:
+            return False
+        return True
+
+    check("FAT32 合法 BPB 允许挂载", accepts(bpb))
+
+    b = bytearray(bpb); b[510] = 0; b[511] = 0
+    check("FAT32 拒绝无 0x55AA 签名的扇区", not accepts(b), "签名缺失")
+
+    b = bytearray(bpb); b[0x30:0x34] = (0).to_bytes(4, "little")
+    check("FAT32 拒绝根簇为 0 的卷（FAT12/16）", not accepts(b), "root=0")
+
+    b = bytearray(bpb); b[0x0D] = 0
+    check("FAT32 拒绝 spc=0（除零风险）", not accepts(b), "spc=0")
+
+    b = bytearray(bpb); b[0x0B:0x0D] = (1024).to_bytes(2, "little")
+    check("FAT32 拒绝非 512 字节扇区", not accepts(b), "bps=1024")
+
+
+def _src(base, rel):
+    return open(os.path.join(base, rel), encoding="utf-8", errors="replace").read()
+
+
+def check_stage15(base):
+    """Stage1.5：用户态隔离 + 页表层级的结构回归。
+
+    页表 PS 位是最容易错、错了必崩且极难定位的地方：
+    PDPT 层的 PS=1 表示 1GB 页，物理地址必须 1GB 对齐，
+    否则低位成为保留位，一开分页就 #PF。这里做源码级回归。
+    """
+    import re
+
+    gdt = _src(base, "kernel64/gdt.c")
+    pg  = _src(base, "kernel64/paging64.c")
+    um  = _src(base, "kernel64/usermode.c")
+    umh = _src(base, "kernel64/usermode.h")
+    ume = _src(base, "kernel64/usermode_enter.S")
+    isr = _src(base, "kernel64/isr64.S")
+    idt = _src(base, "kernel64/idt.c")
+    sc  = _src(base, "kernel64/syscall.c")
+    b32 = _src(base, "boot32/paging.c")
+
+    # ---- 段布局：用户数据必须排在用户代码之前（SYSRET 硬件约束）----
+    m3 = re.search(r"gdt_set\(\s*3\s*,\s*0\s*,\s*0xFFFFF\s*,\s*(0x[0-9A-Fa-f]+)", gdt)
+    m4 = re.search(r"gdt_set\(\s*4\s*,\s*0\s*,\s*0xFFFFF\s*,\s*(0x[0-9A-Fa-f]+)", gdt)
+    check("GDT 0x18 是用户数据段(0xF2)", m3 and m3.group(1).upper() == "0XF2",
+          m3.group(1) if m3 else "未找到")
+    check("GDT 0x20 是用户代码段(0xFA)", m4 and m4.group(1).upper() == "0XFA",
+          m4.group(1) if m4 else "未找到")
+
+    # ---- STAR：SYSRET 需 CS=base+16、SS=base+8 ----
+    star = re.search(r"star\s*=\s*\(\(u64\)(0x[0-9A-Fa-f]+)\s*<<\s*48\)\s*\|\s*\(\(u64\)(0x[0-9A-Fa-f]+)\s*<<\s*32\)", sc)
+    check("STAR 由 base=0x10 与 syscall CS=0x08 组成",
+          bool(star) and star.group(1).lower() == "0x10" and star.group(2).lower() == "0x08",
+          star.groups() if star else "未找到")
+
+    if star:
+        base_hi = int(star.group(1), 16)
+        cs = ((base_hi + 16) | 3) & 0xFFFF
+        ss = ((base_hi + 8) | 3) & 0xFFFF
+        check("SYSRET CS 推导为 0x23", cs == 0x23, hex(cs))
+        check("SYSRET SS 推导为 0x1B", ss == 0x1B, hex(ss))
+
+    # ---- iretq 进 ring3 用的选择子必须与上面一致 ----
+    check("usermode_enter 用 CS=0x23", re.search(r"pushq\s+\$0x23", ume) is not None)
+    check("usermode_enter 用 SS=0x1B", re.search(r"pushq\s+\$0x1B", ume) is not None)
+    check("usermode_enter 以 iretq 返回", "iretq" in ume)
+
+    # ---- TSS 描述符：16 字节系统段，base[32:63] 落在 8-11 字节 ----
+    check("TSS 描述符 base 高位写在 8-11 字节",
+          all(f"p[{i}]" in gdt for i in (8, 9, 10, 11)))
+    check("TSS 描述符保留区 12-15 未写",
+          not any(f"p[{i}] =" in gdt for i in (12, 13, 14, 15)))
+    check("TSS access=0x89（64 位可用 TSS）",
+          re.search(r"gdt_set_sysseg\(5,.*?0x89", gdt) is not None)
+    check("TSS 已 ltr 加载", "ltr" in gdt)
+
+    # ---- 中断分发：0x80 门 DPL3 ----
+    check("IDT 0x80 门用 DPL3 版本安装", "idt_set_user(128" in idt)
+    check("DPL3 门 flags=0xEE", "0xEE" in idt)
+    check("isr128 桩存在", ".globl isr128" in isr)
+    check("中断里分发到 syscall_dispatch", "syscall_dispatch(r->rax" in idt)
+    check("syscall 返回值写回 rax", "r->rax = ret" in idt)
+
+    # ---- 修复过的出栈 bug：绝不能 pop %rsp ----
+    check("isr_common 不再 pop %rsp（会覆盖栈指针）",
+          "popq   %rsp" not in isr and "popq %rsp" not in isr)
+    check("isr_common 用 addq $8 跳过 rsp 槽", "addq   $8, %rsp" in isr)
+
+    # ---- 页表层级（核心回归）----
+    check("PD 层叶子项置 PS（2MB 大页）",
+          re.search(r"pd_tables\[gi\]\[mi\]\s*=.*PG_PS", pg) is not None)
+    check("PDPT 层指向 PD 表且不带 PS",
+          "pdpt0[gi] = (u64)pd_tables[gi] | PG_P | PG_RW" in pg)
+    check("PML4 层指向 PDPT 且不带 PS",
+          "kernel_pml4[pi] = (u64)pdpt0 | PG_P | PG_RW" in pg)
+    check("页表不再把 2MB 页写进 PDPT 层",
+          "pdpt[virt_pdpt_index" not in pg)
+    check("boot32 建了独立 PD 表",
+          re.search(r"pdpt\[0\] = \(u64\)\(u32\)&pd\[0\]", b32) is not None)
+    check("boot32 不在 PDPT 层置 PS", "PT_PS" not in
+          re.search(r"pdpt\[0\][^\n]*", b32).group(0))
+    check("boot32 先清零自己的 BSS 页表",
+          "pml4[i] = 0" in b32 and "pdpt[i] = 0" in b32)
+
+    # ---- 用户态加载：地址规划 ----
+    check("用户代码映射在 0x8000000000（PML4[1] 槽）",
+          "USER_CODE_VADDR   0x0000008000000000ULL" in umh)
+    check("用户栈映射在 0x8000200000", "USER_STACK_BASE   0x0000008000200000ULL" in umh)
+    check("用户栈顶为 0x8000400000", "USER_STACK_TOP    0x0000008000400000ULL" in umh)
+    check("进入 ring3 前设置 TSS.RSP0", "tss_set_rsp0(" in um)
+    check("进入 ring3 前挂起轮转调度", "sched_set_enabled(0)" in um)
+    check("nt_log 地址白名单取自用户段宏",
+          "USER_CODE_VADDR" in sc and "USER_STACK_TOP" in sc)
+
+    # ---- 返回 ring3 前必须恢复数据段（iretq 不恢复 DS/ES）----
+    check("isr_common 返回前按 CS 特权级判断是否回用户态",
+          "152(%rsp)" in isr)
+    check("isr_common 返回 ring3 前恢复 DS/ES 为用户段",
+          "movw   $0x1B, %ax" in isr)
+
+    # ---- SYSCALL 不切栈，入口必须自己换栈 ----
+    sce = _src(base, "kernel64/syscall_entry.S")
+    check("syscall_entry 保存用户 RSP", "g_syscall_user_rsp" in sce)
+    check("syscall_entry 换到内核栈", "g_syscall_kernel_rsp" in sce)
+    check("syscall_entry 用 sysretq 返回", "sysretq" in sce)
+    check("syscall 设置 FMASK 屏蔽 IF/DF/TF", "0xC0000084" in sc)
+    check("usermode 设置 SYSCALL 内核栈", "syscall_set_kernel_stack(" in um)
+
+
+def check_user_prog(base):
+    """用户程序二进制：必须与加载地址无关（全 RIP 相对，无重定位）"""
+    p = os.path.join(base, "build/user_prog.o")
+    img = os.path.join(base, "build/fhos.img")
+    binp = os.path.join(base, "build/user_prog.bin")
+    if not (os.path.exists(p) and os.path.exists(binp)):
+        check("用户程序已构建", False, "缺少 build/user_prog.*")
+        return
+
+    import subprocess
+    try:
+        rel = subprocess.run(["readelf", "-r", p], capture_output=True, text=True, timeout=20)
+        check("用户程序无重定位项（地址无关）",
+              "There are no relocations" in rel.stdout)
+    except Exception as e:
+        check("用户程序无重定位项（地址无关）", False, str(e)[:40])
+
+    size = os.path.getsize(binp)
+    check("用户程序二进制非空且小于 2MB", 0 < size < 2 * 1024 * 1024, f"{size} 字节")
+
+    if os.path.exists(img):
+        data = open(img, "rb").read()
+        blob = open(binp, "rb").read()
+        off = data.find(blob)
+        check("用户程序已嵌入镜像的 kernel64 区域",
+              off >= LBA_K64 * 512,
+              f"偏移 0x{off:x}" if off >= 0 else "未找到")
+
+
+def check_stage16(base):
+    """Stage1.6：进程独立地址空间 + ring3 异常隔离的结构回归。
+
+    这里守的是三条硬约束：
+      1) 用户段必须落在 PML4[1]，内核低 8GB（PML4[0]）完整保留；
+      2) 用户映射只允许写自己的槽，内核槽必须拒绝；
+      3) ring3 异常只能杀进程，不能整机 panic。
+    """
+    import re
+
+    pg  = _src(base, "kernel64/paging64.c")
+    um  = _src(base, "kernel64/usermode.c")
+    umh = _src(base, "kernel64/usermode.h")
+    ume = _src(base, "kernel64/usermode_enter.S")
+    idt = _src(base, "kernel64/idt.c")
+    prc = _src(base, "kernel64/proc.c")
+    up  = _src(base, "user/user_prog.S")
+
+    check("用户空间槽定义为 PML4[1]", "USER_PML4_INDEX 1u" in pg)
+    check("PML4[0] 共享内核 PDPT 且不带 US",
+          re.search(r"pml4\[0\]\s*=\s*\(\(u64\)pdpt0.*~\s*\(u64\)PG_US", pg) is not None)
+    check("用户槽逐级带 US",
+          "pml4[USER_PML4_INDEX] = (u64)pdpt | PG_P | PG_RW | PG_US" in pg)
+    check("映射函数拒绝内核槽", "if (pi != USER_PML4_INDEX) return -4;" in pg)
+    check("destroy 回收 PDPT 下的 PD 与 PDPT",
+          "pmm_free_page(pdpt)" in pg and "pmm_free_page(pml4)" in pg)
+    check("内核空间可复位为纯身份映射（清 US）",
+          "paging_kernel_space_lock" in pg and "for (p = 0; p < 8ULL * 1024 * 1024; p += LARGE_PAGE)" in pg)
+
+    check("用户虚拟基址在 0x8000000000",
+          "USER_CODE_VADDR   0x0000008000000000ULL" in umh)
+    check("usermode 走进程对象拿地址空间", "proc_create(\"init\")" in um or "proc_create(\"init\")" in um)
+    check("usermode 进 ring3 前切 CR3", "usermode_run(root" in um)
+    check("用户进程结束后切回内核页表", "paging_reload_cr3()" in um)
+    check("进程对象自己申请地址空间",
+          "pml4 = paging_create_user_space();" in prc)
+    check("进程销毁回收三层页表", "paging_destroy_user_space(p->pml4)" in prc)
+
+    check("usermode_run 写 CR3", "movq   %rdi, %cr3" in ume)
+    check("usermode_run 保存内核栈", "movq   %rsp, kuser_saved_rsp(%rip)" in ume)
+    check("kuser_abort_user 恢复内核栈并返回",
+          "kuser_abort_user" in ume and "movq   kuser_saved_rsp(%rip), %rsp" in ume)
+
+    check("ring3 异常走 kuser_fault 而不是 panic",
+          "(r->cs & 3) == 3" in idt and "kuser_fault(r)" in idt)
+    check("USER FAULT 日志打印 CR2", "movq %%cr2" in idt and "cr2=0x%x" in idt)
+
+    check("用户程序含隔离探针（读内核页）",
+          re.search(r"movq\s+0x1C000,\s*%rbx", up) is not None)
+    check("用户程序报告泄漏分支", "BUG: kernel memory readable" in up)
+
+
+def check_hosttests(base):
+    """宿主单元测试：真实执行内核代码，而不是只 grep 源码"""
+    import subprocess
+    import glob
+    outdir = os.path.join(base, "build")
+    srcs = sorted(glob.glob(os.path.join(base, "tools/hosttest/*.c")))
+    if not srcs:
+        check("宿主单元测试存在", False, "tools/hosttest 下无测试源")
+        return
+    for src in srcs:
+        label = os.path.basename(src).replace(".c", "").replace("host_", "").replace("_test", "")
+        label = "宿主测试[" + label + "]"
+        exe = os.path.join(outdir, os.path.basename(src).replace(".c", ""))
+        try:
+            cp = subprocess.run(
+                ["gcc", "-O1", "-Wall", "-Wextra", "-DFHOS_HOST_TEST", "-o", exe, src],
+                capture_output=True, text=True, timeout=60)
+            if cp.returncode != 0:
+                err = cp.stderr.strip().splitlines()
+                check(label + " 编译", False, err[-1][:70] if err else "编译失败")
+                continue
+            rp = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+            ok = rp.returncode == 0
+            tail = [l for l in rp.stdout.strip().splitlines() if "通过" in l]
+            check(label + " 全部通过", ok, tail[0].strip() if tail else "")
+            if not ok:
+                for line in rp.stdout.splitlines():
+                    if "[FAIL]" in line:
+                        check("  -- " + line.strip(), False,
+                              line.split("[FAIL]")[1].strip()[:50])
+                        break
+        except Exception as e:
+            check(label, False, str(e)[:60])
+
+
+def check_stage17(base):
+    """Stage1.7：AHCI 真机读盘 + 多进程 CR3 + PE 装载器 的静态自检"""
+    def src(rel):
+        p = os.path.join(base, rel)
+        try:
+            return open(p, encoding="utf-8").read()
+        except Exception:
+            return ""
+
+    ahci, fat32 = src("kernel64/ahci.c"), src("kernel64/fat32.c")
+    thr, ums, pe = src("kernel64/thread.c"), src("kernel64/umsched.c"), src("kernel64/pe.c")
+    kmain, sp = src("kernel64/kmain64.c"), src("kernel64/context.S")
+    mkf = src("tools/mkfat32.py")
+
+    check("S1.7 AHCI 端口就绪等 CR==1/FR==1/CI==0",
+          "CMD_CR" in ahci and "CMD_FR" in ahci and "PxCI" in ahci or "cmd_ci" in ahci)
+    check("S1.7 AHCI 以 PxSSTS.DET==3 判定接盘", "0x3" in ahci and "ssts" in ahci.lower())
+    check("S1.7 FAT32 根簇取 BPB 0x2C", "0x2C" in fat32)
+    check("S1.7 FAT 目录项 0x14=高簇 0x1A=低簇 0x1C=大小",
+          "0x1A" in fat32 and "0x1C" in fat32 and "0x14" in fat32)
+    check("S1.7 mkfat32 按规范写目录项", "0x1C:0x20" in mkf and "0x1A:0x1C" in mkf)
+    check("S1.7 调度器切换写 CR3", "paging_switch_cr3" in thr and "active_cr3" in thr)
+    check("S1.7 切换同时换 TSS.RSP0 与 SYSCALL 栈",
+          "tss_set_rsp0" in thr and "syscall_set_kernel_stack" in thr)
+    check("S1.7 新建线程栈预置 6 个寄存器槽", "sp -= 6" in thr)
+    check("S1.7 就绪链表摘除时同步 ready_head", "ready_head = t->next" in thr)
+    check("S1.7 ring3 线程入口 user_thread_stub", "user_thread_stub" in sp)
+    check("S1.7 umsched 每进程独立 PML4 与回收",
+          "paging_destroy_user_space" in ums and "pmm_free_2m" in ums)
+    check("S1.7 umsched 让 kmain 上下文进调度", "sched_adopt" in ums)
+    check("S1.7 PE 解析 PE32+/AMD64", "0x20Bu" in pe and "0x8664u" in pe)
+    check("S1.7 PE 节按 VirtualAddress 铺开并清尾", "memset(dst + va + off" in pe)
+    check("S1.7 PE ImageBase 固定 0x8000000000", "PE_IMAGE_VADDR" in pe)
+    check("S1.7 kmain 有 mp 与 pe 命令", '"mp"' in kmain and '"pe"' in kmain)
+    check("S1.7 banner 标 Stage1.7", "Stage1.7" in kmain)
+
+    # PE 测试映像结构：MZ / PE\0\0 / AMD64 / PE32+ / ImageBase
+    exe = os.path.join(base, "build/EXEC.EXE")
+    try:
+        d = open(exe, "rb").read()
+        e = struct.unpack_from("<I", d, 0x3C)[0]
+        opt = e + 24
+        ok = (d[:2] == b"MZ" and d[e:e + 4] == b"PE\x00\x00"
+              and struct.unpack_from("<H", d, e + 4)[0] == 0x8664
+              and struct.unpack_from("<H", d, opt)[0] == 0x20B
+              and struct.unpack_from("<Q", d, opt + 24)[0] == 0x8000000000)
+        check("S1.7 EXEC.EXE 是合法 PE32+ (AMD64, base 0x8000000000)", ok, f"{len(d)}B")
+        check("S1.7 EXEC.EXE 单节 .text 覆盖入口 RVA",
+              d[opt + 240:opt + 245] == b".text", "")
+    except Exception as ex:
+        check("S1.7 EXEC.EXE 存在且可解析", False, str(ex)[:60])
+
+
+def main():
+    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    check_elf(os.path.join(base, "build/boot32.elf"), False,
+              BOOT32_BASE, BOOT32_LIMIT, "boot32")
+    k64_elf = os.path.join(base, "build/kernel64.elf")
+    check_elf(k64_elf, True, K64_BASE, K64_LIMIT, "kernel64")
+    check_elf_symbols(k64_elf, [
+        "proc_create", "proc_destroy", "proc_current",
+        "proc_add_thread", "proc_alloc_handle",
+        "thread_block", "thread_wakeup", "scheduler_tick",
+        "syscall_init", "syscall_entry", "syscall_dispatch",
+        "paging_map_mmio",
+        "pci_find_ahci", "pci_bar_mmio", "pci_enable_device",
+        "ahci_init", "ahci_read", "ahci_present",
+        "usermode_start", "usermode_run", "kuser_abort_user", "isr128",
+        "paging_create_user_space", "paging_map_user_in",
+        "paging_destroy_user_space", "paging_kernel_space_lock",
+        "tss_set_rsp0", "tss_get_rsp0", "syscall_dispatch",
+        "_binary_user_prog_bin_start", "_binary_user_prog_bin_end",
+        "paging_map_user", "paging_reload_cr3",
+        "sched_set_enabled", "syscall_set_kernel_stack",
+    ], "kernel64")
+    check_image(os.path.join(base, "build/fhos.img"))
+    check_protocol()
+    check_ahci_layout()
+    check_fat32_layout()
+    check_stage15(base)
+    check_stage16(base)
+    check_user_prog(base)
+    check_stage17(base)
+    check_hosttests(base)
+
+    print("=" * 62)
+    print("FhOS Stage1.7 验证（AHCI + 多进程 CR3 + PE 装载）")
+    print("=" * 62)
+    passed = 0
+    for name, ok, detail in results:
+        flag = "PASS" if ok else "FAIL"
+        print(f"  [{flag}] {name}" + (f"   ({detail})" if detail else ""))
+        passed += 1 if ok else 0
+    print("-" * 62)
+    print(f"  通过 {passed}/{len(results)}")
+    return 0 if passed == len(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

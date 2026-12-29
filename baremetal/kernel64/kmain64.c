@@ -1,0 +1,252 @@
+#include "kernel.h"
+#include "vfs.h"
+#include "syscall.h"
+#include "ahci.h"
+#include "usermode.h"
+#include "umsched.h"
+
+/* ============================================================
+ * FhOS kernel64 主流程
+ * E820 信息块固定在 0x5000（Stage2 采集）
+ * ============================================================ */
+
+#define CMD_LINE_MAX 128
+
+static char cmd_line[CMD_LINE_MAX];
+static u32  cmd_len = 0;
+
+void klog(const char *fmt, ...)
+{
+    char    buf[300];
+    va_list ap;
+    int     n;
+
+    va_start(ap, fmt);
+    /* 注意：必须用 kvsprintf 接收 va_list。
+     * 把 va_list 直接传给变参函数 ksnprintf(...) 会让它被当作
+     * 普通参数入栈，格式串拿到的实际是 ap 指针本身，导致
+     * 所有多参数日志打印出垃圾地址（曾把 CR3 打成 0x5cd48）。 */
+    n = kvsprintf(buf, (int)sizeof(buf), fmt, ap);
+    va_end(ap);
+
+    console_printf("%s\n", buf);
+    serial_puts(buf);
+    serial_puts("\r\n");
+    if (n > 0) fhrpc_log(buf);
+}
+
+static void print_banner(void)
+{
+    console_set_color(0x0B, 0x00);
+    console_puts("============================================================\n");
+    console_puts("   FhOS 0.1.0  (Stage1.7)   64-bit LONG MODE\n");
+    console_puts("   Independent Kernel | x86-64 | AHCI Storage | Multi-Process CR3 Switch\n");
+    console_puts("============================================================\n");
+    console_set_color(0x0F, 0x00);
+}
+
+/* 列出根目录（VFS + FAT32 + 块层全链路验证） */
+static void do_ls(void)
+{
+    if (!fat32_mounted()) {
+        console_printf("ls: no filesystem mounted\n");
+        return;
+    }
+    fat32_list_root_console();
+}
+
+/* 读一个文件并打印（覆盖 AHCI 读扇区 -> FAT32 簇链 -> VFS 缓冲） */
+static void do_cat(const char *name)
+{
+    char buf[256];
+    int fd, n, total = 0;
+
+    if (!fat32_mounted()) {
+        console_printf("cat: no filesystem mounted\n");
+        return;
+    }
+    fd = vfs_open(name, VFS_READ);
+    if (fd < 0) {
+        console_printf("cat: %s not found\n", name);
+        return;
+    }
+    console_printf("--- %s (%u bytes) ---\n", name, (u32)vfs_size(fd));
+    while ((n = vfs_read(fd, buf, sizeof(buf) - 1)) > 0) {
+        buf[n] = 0;
+        console_puts(buf);
+        total += n;
+        if (total > 65536) break;
+    }
+    vfs_close(fd);
+    if (total == 0) console_puts("(empty)");
+    console_puts("\n--- EOF ---\n");
+}
+
+static void do_command(const char *cmd)
+{
+    if (strcmp(cmd, "help") == 0) {
+        console_puts("commands: help  info  mem  disk  ticks  cpu  clear  reboot  user  mp  pe\n");
+        console_puts("  user  - launch ring3 test program in its own address space\n");
+        console_puts("  mp    - 4 concurrent ring3 processes, scheduler switches CR3\n");
+        console_puts("  pe    - load EXEC.EXE (PE32+ image) from FAT32, run at ring3\n");
+        console_puts("  ls    - list root directory of the mounted FAT32 volume\n");
+        console_puts("  cat <NAME> - dump a file from the mounted volume\n");
+    } else if (strcmp(cmd, "user") == 0) {
+        int rc;
+        console_puts("launching ring3 user program...\n");
+        rc = usermode_start();
+        /* 返回 0 = 用户进程已终止、内核已恢复；负值才是启动失败 */
+        if (rc < 0)
+            console_printf("usermode_start failed: %d\n", rc);
+    } else if (strcmp(cmd, "mp") == 0) {
+        int rc;
+        console_puts("starting concurrent ring3 processes...\n");
+        rc = umsched_demo();
+        if (rc != 0) console_printf("umsched_demo failed: %d\n", rc);
+    } else if (strcmp(cmd, "pe") == 0) {
+        int rc;
+        console_puts("loading EXEC.EXE (PE32+) from FAT32 volume...\n");
+        rc = umsched_run_pe("EXEC.EXE");
+        if (rc != 0) console_printf("pe: failed rc=%d\n", rc);
+    } else if (strcmp(cmd, "info") == 0) {
+        char buf[220];
+        kernel_status(buf, sizeof(buf));
+        console_printf("%s\n", buf);
+    } else if (strcmp(cmd, "mem") == 0) {
+        pmm_dump_console();
+    } else if (strcmp(cmd, "disk") == 0) {
+        ahci_dump_console();
+    } else if (strcmp(cmd, "ls") == 0) {
+        do_ls();
+    } else if (strncmp(cmd, "cat ", 4) == 0) {
+        char up[40];
+        u32 i = 0;
+        /* FAT32 短名是大小写不敏感的，用户输入统一转大写再查 */
+        while (cmd[4 + i] && i < sizeof(up) - 1) {
+            char ch = cmd[4 + i];
+            if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+            up[i++] = ch;
+        }
+        up[i] = 0;
+        do_cat(up);
+    } else if (strcmp(cmd, "ticks") == 0) {
+        console_printf("ticks=%u (approx %u seconds)\n", pit_ticks(), pit_ticks() / 100);
+    } else if (strcmp(cmd, "cpu") == 0) {
+        u32 a, b, c, d;
+        char vendor[13];
+        __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0));
+        memcpy(vendor, &b, 4);
+        memcpy(vendor + 4, &d, 4);
+        memcpy(vendor + 8, &c, 4);
+        vendor[12] = 0;
+        console_printf("CPU vendor: %s\n", vendor);
+    } else if (strcmp(cmd, "clear") == 0) {
+        console_clear();
+    } else if (strcmp(cmd, "reboot") == 0) {
+        console_puts("rebooting...\n");
+        pit_sleep_ms(100);
+        outb(0x64, 0xFE);
+        for (;;) hlt();
+    } else if (strlen(cmd) > 0) {
+        console_printf("unknown command: %s\n", cmd);
+    }
+}
+
+static void handle_key(char c)
+{
+    if (c == '\n') {
+        console_putc('\n');
+        cmd_line[cmd_len] = 0;
+        do_command(cmd_line);
+        cmd_len = 0;
+        console_puts("FhOS> ");
+    } else if (c == '\b') {
+        if (cmd_len > 0) {
+            cmd_len--;
+            console_putc('\b');
+            console_putc(' ');
+            console_putc('\b');
+        }
+    } else if (c >= 32 && c < 127) {
+        if (cmd_len < CMD_LINE_MAX - 1) {
+            cmd_line[cmd_len++] = c;
+            console_putc(c);
+        }
+    }
+}
+
+void kmain64(void)
+{
+    console_init();
+    serial_init();
+
+    print_banner();
+
+    gdt_init();
+    klog("GDT loaded (64-bit descriptors)");
+    idt_init();
+    klog("IDT loaded (exceptions + IRQ stubs)");
+
+    pic_init();
+    klog("PIC remapped: master=0x20 slave=0x28");
+
+    pit_init(100);
+    klog("PIT running at 100Hz");
+
+    keyboard_init();
+    klog("PS/2 keyboard ready");
+
+    pmm_init(0x5000);
+    pmm_dump_console();
+
+    paging_init();
+    /* 清掉引导阶段可能遗留的 US 位，内核空间对 ring3 一律关闭 */
+    paging_kernel_space_lock();
+    klog("paging: full identity map installed, kernel space locked (US=0)");
+
+    {
+        int arc = ahci_init();
+        if (arc == 0)
+            klog("ahci: SATA drive ready, sectors=%u (%u MB)",
+                 (u32)ahci_sector_count(),
+                 (u32)(ahci_sector_count() / 2048));
+        else
+            klog("ahci: no usable SATA device (rc=%d)", arc);
+    }
+
+    sched_init();
+    klog("scheduler: idle thread started");
+
+    syscall_init();
+    klog("syscall: SYSCALL/SYSRET path enabled (Nt table loaded)");
+
+    {
+        int mrc = fat32_mount();
+        if (mrc == 0)
+            klog("vfs: FAT32 volume mounted");
+        else if (!ahci_present())
+            klog("vfs: no block device, filesystem not mounted");
+        else
+            klog("vfs: mount rejected (rc=%d) - not a FAT32 volume", mrc);
+    }
+
+    fhrpc_init();
+    klog("FhRPC channel up on COM1 @115200 8N1");
+
+    sti();
+    klog("interrupts enabled - system running in long mode");
+
+    console_puts("\nFhOS> ");
+
+    for (;;) {
+        fhrpc_poll();
+
+        for (;;) {
+            int c = keyboard_getchar();
+            if (c < 0) break;
+            handle_key((char)c);
+        }
+
+        __asm__ volatile("hlt");
+    }
+}

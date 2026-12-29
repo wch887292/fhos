@@ -1,0 +1,24 @@
+#ifndef FHOS_SYSCALL_H
+#define FHOS_SYSCALL_H
+
+#include "kernel.h"
+
+/* Nt* 系统调用号（骨架；命名沿用 Windows Nt 习惯） */
+#define SYS_NOP         0
+#define SYS_GET_PID     1
+#define SYS_YIELD       2
+#define SYS_THREAD_EXIT 3
+#define SYS_READ_FILE   4
+#define SYS_WRITE_FILE  5
+#define SYS_LOG         6      /* rdi = 用户态字符串地址，内核打印 */
+
+void syscall_init(void);
+
+/* SYSCALL 指令不切换栈，进入内核前必须预置一个内核栈顶 */
+void syscall_set_kernel_stack(u64 top);
+
+/* int 0x80 与 SYSCALL 共用的统一分发入口
+ * 参数：nr, a, b, c, d, e（对应 rax, rdi, rsi, rdx, r10, r8） */
+u64 syscall_dispatch(u64 nr, u64 a, u64 b, u64 c, u64 d, u64 e);
+
+#endif
