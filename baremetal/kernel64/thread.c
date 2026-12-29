@@ -318,6 +318,11 @@ static void sched_switch(struct thread *prev, struct thread *next)
      * 递减来触发重调度，idle 若沿用旧的 current，就永远扣的是别人的时间片，
      * tick 再也轮不到别人（表现为系统停住但时钟还在跑）。 */
     current = next;
+    /* proc_current() 必须跟着线程走：之前只在 sched_init() 里设过一次，
+     * 切到用户线程时仍返回 kmain 的进程，导致内核里按"当前进程"取
+     * pml4 的地方（如 Win32 WriteFile 读用户缓冲区）拿到别人的页表，
+     * 表现为合法的用户地址读不到，Win32 API 静默返回失败。 */
+    if (next->proc) proc_set_current(next->proc);
     switch_to(prev, next);
 }
 

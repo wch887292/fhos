@@ -59,7 +59,7 @@ KERNEL64_C := kernel64/kmain64.c kernel64/console.c kernel64/serial.c \
               kernel64/pci.c kernel64/ahci.c \
               kernel64/blk.c kernel64/fat32.c kernel64/vfs.c \
               kernel64/fhrpc.c kernel64/syscall.c kernel64/usermode.c \
-              kernel64/umsched.c kernel64/pe.c
+              kernel64/umsched.c kernel64/pe.c kernel64/win32.c
 KERNEL64_OBJS := $(patsubst %.S,$(BUILD)/%.o,$(KERNEL64_S)) \
                  $(patsubst %.c,$(BUILD)/%.o,$(KERNEL64_C)) \
                  $(USER_BLOB) $(HEAP_BLOB)
@@ -178,3 +178,13 @@ clean:
 # 6MB 映像的同一份代码：验证"映像可以超过 2MB"（Stage1.8.2）
 $(BUILD)/BIG.EXE: $(BUILD)/pe_prog.bin
 	python3 tools/mkpe.py --in $< --out $@ --image-mb 6
+
+# ---- Stage1.8.3：真正的 Windows PE32+ 程序（mingw-w64 交叉编译，带导入表） ----
+MINGW := x86_64-w64-mingw32-gcc
+
+$(BUILD)/WIN.EXE: user/win32_hello.c | $(BUILD)
+	$(MINGW) -nostartfiles -O2 -Wall \
+	    -Wl,--entry,_start -Wl,--subsystem,console \
+	    -Wl,--image-base,0x8000000000 \
+	    -o $@ $< -lkernel32
+	@echo "[ok] WIN.EXE $$(stat -c%s $@) bytes (mingw-w64 PE32+)"

@@ -6,6 +6,7 @@
 
 #include "syscall.h"
 #include "usermode.h"
+#include "win32.h"
 #include "proc.h"
 #include "thread.h"
 #include "usermode.h"
@@ -136,6 +137,66 @@ static u64 nt_log(u64 a, u64 b, u64 c, u64 d, u64 e)
     return i;
 }
 
+/* ---------- Stage1.8.3：Win32 最小 ABI 的内核实现 ---------- */
+
+/* HANDLE GetStdHandle(DWORD nStdHandle) —— 我们不校验句柄，返回一个小整数占位 */
+static u64 nt_w32_getstdhandle(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)b; (void)c; (void)d; (void)e;
+    return 0x1000ull + ((u64)(long long)a & 0xFFull);
+}
+
+/* BOOL WriteFile(HANDLE, LPCVOID buf, DWORD len, LPDWORD written, LPOVERLAPPED)
+ * 语义照 Windows：把用户缓冲区内容写到标准输出，成功返回非 0，
+ * 并在 written 指针里回填实际写出的字节数。 */
+static u64 nt_w32_writefile(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    struct process *p = proc_current();
+    char buf[256];
+    u32 len = (u32)c, i;
+
+    (void)a; (void)e;
+    if (!p || !p->pml4 || !b) return 0;
+    if (len > sizeof(buf) - 1) len = sizeof(buf) - 1;
+
+    if (win32_uread(p->pml4, b, buf, len) != 0) {
+        return 0;
+    }
+    for (i = 0; i < len; i++) console_putc(buf[i]);
+    buf[len] = 0;
+    serial_puts(buf);                      /* 串口同步一份，便于取证 */
+
+    if (d) {
+        u32 done = len;
+        win32_uwrite(p->pml4, d, &done, 4);  /* lpNumberOfBytesWritten */
+    }
+    return 1;
+}
+
+static u64 nt_w32_exitproc(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    return nt_thread_exit(a, b, c, d, e);
+}
+
+static u64 nt_w32_sleep(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)b; (void)c; (void)d; (void)e;
+    pit_sleep_ms((u32)a);
+    return 0;
+}
+
+static u64 nt_w32_tickcount(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    return (u64)pit_ticks() * 10ull;        /* PIT 100Hz -> 10ms/tick */
+}
+
+static u64 nt_w32_closehandle(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    return 1;                               /* 句柄是假的，关掉总成功 */
+}
+
 /* ---------- 路由表 ---------- */
 
 static sys_fn sys_table[] = {
@@ -149,6 +210,13 @@ static sys_fn sys_table[] = {
     [SYS_HEAP_BASE]   = nt_heap_base,
     [SYS_HEAP_LIMIT]  = nt_heap_limit,
     [SYS_PGFAULT]     = nt_pgfault,
+    [SYS_W32_GETSTDHANDLE] = nt_w32_getstdhandle,
+    [SYS_W32_WRITEFILE]    = nt_w32_writefile,
+    [SYS_W32_EXITPROC]     = nt_w32_exitproc,
+    [SYS_W32_SLEEP]        = nt_w32_sleep,
+    [SYS_W32_TICKCOUNT]    = nt_w32_tickcount,
+    [SYS_W32_GETPID]       = nt_get_pid,
+    [SYS_W32_CLOSEHANDLE]  = nt_w32_closehandle,
 };
 
 #define SYS_COUNT (sizeof(sys_table) / sizeof(sys_table[0]))

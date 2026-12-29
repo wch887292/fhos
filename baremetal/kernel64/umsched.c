@@ -18,6 +18,7 @@
  * ============================================================ */
 
 #include "umsched.h"
+#include "win32.h"
 #include "thread.h"
 #include "proc.h"
 #include "usermode.h"
@@ -267,6 +268,9 @@ int umsched_run_pe(const char *file)
     rc = paging_map_user_in(p->pml4, USER_STACK_BASE, (u64)stack_pa, PAGE_2M);
     if (rc == 0)
         rc = pe_map_into(p->pml4, file_pa, total, &entry, &img_size, &entry_rva);
+    /* Stage1.8.3：映像铺好后补导入表 —— Windows 程序靠这一步才能调 API */
+    if (rc == 0)
+        rc = win32_patch_imports(p->pml4, file_pa, total);
     pmm_free_2m(file_pa);
     if (rc != 0) {
         klog("pe: load FAILED rc=%d", rc);

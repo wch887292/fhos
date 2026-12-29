@@ -9,15 +9,17 @@
 构建产物 `build/fhos.img` 是裸磁盘镜像，`dd` 写入 U 盘即可在普通 PC 上从 BIOS 启动；同一份镜像也能在 QEMU(x86_64) 里跑。
 
 ```
-当前阶段（Stage1.8.2）：按需分页 + 用户态堆 + 多进程连续执行稳定
+当前阶段（Stage1.8.3）：真 Windows PE32+ 程序调 Win32 API 并输出成功
 已具备：长模式内核 + 进程对象 + 调度 + SYSCALL/SYSRET 与 Nt* 路由 + PCI/AHCI(SATA DMA 读/写)
         + VFS/FAT32 读写（ls / cat / write 真读写真盘）+ 用户段/TSS + ring3 调用 + 每进程独立 PML4
         + 4 个 ring3 进程同队列轮转、切换时换 CR3 与 TSS.RSP0 + PE32+ 映像从 FAT32 装载后 ring3 执行
         + 用户堆按需分页（heap 命令：8MB 窗口、8192 次缺页逐页补）+ PE 映像 32MB 窗口逐页铺开
+        + PE 导入表解析 + 用户态 stub 页 + 最小 Win32 ABI（KERNEL32 9 个符号），
+          mingw-w64 交叉编译的真 hello.exe 在 FhOS 上跑起来并打出中文/英文输出
         + 内核态 TCB 由调度器持有、命令等待循环每轮强制回内核页表并加看门狗（user→mp→heap→pe 连续跑不再卡死）
         + 2MB 块按 2MB 归还、内核栈整块（4 页）回收，消除分配记账错配
         + GitHub Actions CI（每次 push 自动构建 + 214 项离线校验 + 产物 artifact）
-尚不包含：PE 导入表/重定位与 Windows API 层、图形界面、SMP（后续阶段）
+尚不包含：msvcrt/CRT 启动、重定位（固定基址装载）、图形界面、SMP（后续阶段）
 ```
 
 ## 分层架构

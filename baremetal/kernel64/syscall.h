@@ -15,6 +15,15 @@
 #define SYS_HEAP_LIMIT  8      /* 返回用户态堆上限（不含） */
 #define SYS_PGFAULT     9      /* 返回累计按需补页次数（诊断） */
 
+/* Stage1.8.3：Win32 最小 ABI 层的内核后端（只由用户态 stub 页调用） */
+#define SYS_W32_GETSTDHANDLE 10
+#define SYS_W32_WRITEFILE    11   /* WriteFile/WriteConsoleA：写控制台 */
+#define SYS_W32_EXITPROC     12   /* ExitProcess */
+#define SYS_W32_SLEEP        13   /* Sleep（毫秒） */
+#define SYS_W32_TICKCOUNT    14   /* GetTickCount64（毫秒） */
+#define SYS_W32_GETPID       15   /* GetCurrentProcessId */
+#define SYS_W32_CLOSEHANDLE  16
+
 void syscall_init(void);
 
 /* SYSCALL 指令不切换栈，进入内核前必须预置一个内核栈顶 */
