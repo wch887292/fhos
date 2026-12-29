@@ -9,7 +9,7 @@
 构建产物 `build/fhos.img` 是裸磁盘镜像，`dd` 写入 U 盘即可在普通 PC 上从 BIOS 启动；同一份镜像也能在 QEMU(x86_64) 里跑。
 
 ```
-当前阶段（Stage1.8.4）：标准 mingw 程序（普通 main() + printf）在 FhOS 上直接跑出正确输出
+当前阶段（Stage1.8.5）：任意 ImageBase 装载——mingw 程序零参数直接编、直接跑
 已具备：长模式内核 + 进程对象 + 调度 + SYSCALL/SYSRET 与 Nt* 路由 + PCI/AHCI(SATA DMA 读/写)
         + VFS/FAT32 读写（ls / cat / write 真读写真盘）+ 用户段/TSS + ring3 调用 + 每进程独立 PML4
         + 4 个 ring3 进程同队列轮转、切换时换 CR3 与 TSS.RSP0 + PE32+ 映像从 FAT32 装载后 ring3 执行
@@ -19,10 +19,12 @@
         + 用户态 CRT 支撑库 fhcrt（49 个导出符号：__tmainCRTStartup 链路所需的 msvcrt/KERNEL32
           全解析）+ TEB/TLS（NT_TIB 布局 + GS base）+ 按值传字符 syscall，
           标准 `#include <stdio.h>` + 普通 `main()` 的程序不写 `_start` 也能跑，printf 真出字
+        + 任意 ImageBase 装载：解析 `.reloc`（DIR64/HIGHLOW）做基址搬迁，
+          mingw 默认基址 0x140000000 的程序不用任何 `-Wl` 参数，直接编、直接丢进卷、直接跑
         + 内核态 TCB 由调度器持有、命令等待循环每轮强制回内核页表并加看门狗（user→mp→heap→pe 连续跑不再卡死）
         + 2MB 块按 2MB 归还、内核栈整块（4 页）回收，消除分配记账错配
         + GitHub Actions CI（每次 push 自动构建 + 214 项离线校验 + 产物 artifact）
-尚不包含：重定位（仍要求固定基址装载）、图形界面、SMP（后续阶段）；fhcrt 只覆盖整数/字符串格式化，无浮点
+尚不包含：图形界面、SMP（后续阶段）；fhcrt 只覆盖整数/字符串格式化，无浮点、无文件 I/O
 ```
 
 ## 分层架构
@@ -256,6 +258,10 @@ python3 tools/fhrpc_client.py --port /tmp/fhos.in ping
 - **AHCI 驱动已接通，但未经真机验证**：链路（PCI 定位 → ABAR 映射 → HBA 复位 → 端口初始化 → IDENTIFY → DMA 读）完整，离线只做到协议字节级校验；真机首次运行仍需确认控制器位置、ABAR 映射与端口就绪。
 - **只支持 AHCI(SATA)**：PATA(IDE) 与 NVMe 未实现。
 - **FAT32**：已支持写入（1.8.1），仍无 LFN 长文件名，路径仅根目录 8.3 短名；只接受 512 字节扇区。
+- **重定位**：只处理 `.reloc` 里的 DIR64 / HIGHLOW / ABSOLUTE 三类；无重定位且基址不是
+  `0x8000000000` 的映像会被明确拒绝（-14），不会假装装载成功。
+- **DLL 不是真 DLL**：导入由 fhcrt（固定基址 `0x8050000000`）+ stub 页模拟，尚未做真正的
+  模块装载（`LoadLibrary`/`GetProcAddress` 未实现）。
 - 卷必须是 FAT32；遇到 GPT/NTFS/无签名的扇区会被明确拒绝挂载并打印返回码，不会把垃圾数据当作文件系统解析。
 - 内核主栈固定在 0x5D000；线程栈由 PMM 逐页分配。
 - 串口是唯一外部通道；新主板需要 USB 转 TTL 模块接 COM 针脚。
@@ -266,10 +272,9 @@ python3 tools/fhrpc_client.py --port /tmp/fhos.in ping
 - 引导链、64 位长模式、进程/线程调度、每进程独立 PML4、AHCI 读写盘、FAT32 读写、
   ring3 隔离、PE32+ 装载 + 导入回填、用户态 CRT（fhcrt）全部已在 QEMU 11.2.0 实测跑通。
 - 下一步优先级：
-  1. **任意 ImageBase 装载**（解析 `.reloc` 做基址搬迁）—— 摘掉"编译时必须带 `-Wl,--image-base`"的约束，
-     让程序"零参数直接编、直接丢进 FAT32 卷、直接跑"；
-  2. fhcrt 补文件 I/O 与浮点格式化；
-  3. 再进 Stage2 的 Windows 应用兼容广度（更多 DLL 符号）。
+  1. fhcrt 补文件 I/O（`fopen/fread/fwrite`）与浮点格式化；
+  2. 覆盖更多 DLL 符号（user32/gdi32 起步），扩大能跑的 Windows 程序面；
+  3. 图形界面（Stage1.9）：framebuffer + 简单窗口。
 
 ## 常见问题：能不能直接装到电脑/U 盘上
 

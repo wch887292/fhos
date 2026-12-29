@@ -7,6 +7,7 @@ typedef unsigned short     u16;
 typedef unsigned int       u32;
 typedef unsigned long      u64;
 typedef signed int         s32;
+typedef signed long        s64;
 typedef unsigned long      size_t;
 
 #define NULL ((void *)0)

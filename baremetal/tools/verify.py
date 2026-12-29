@@ -666,7 +666,17 @@ def check_stage17(base):
     check("S1.7 umsched 让 kmain 上下文进调度", "sched_adopt" in ums)
     check("S1.7 PE 解析 PE32+/AMD64", "0x20Bu" in pe and "0x8664u" in pe)
     check("S1.7 PE 节按 VirtualAddress 铺开并清尾", "memset(dst + va + off" in pe)
-    check("S1.7 PE ImageBase 固定 0x8000000000", "PE_IMAGE_VADDR" in pe)
+    check("S1.8.5 PE 支持任意 ImageBase（不再硬性等于 0x8000000000）",
+          "if (image_base != PE_IMAGE_VADDR) return -9" not in pe)
+    check("S1.8.5 基址重定位表解析（DIR64 / HIGHLOW / ABSOLUTE）",
+          "PE_RELOC_DIR64" in pe and "PE_RELOC_HIGHLOW" in pe
+          and "PE_RELOC_ABS" in pe and "pe_apply_relocs" in pe)
+    check("S1.8.5 搬基址前先逐条校验目标落在映像内",
+          "if (target + 8 > size_image) return -32" in pe)
+    check("S1.8.5 无 .reloc 且需搬迁时拒绝装载（-14）",
+          "needs move but no .reloc" in pe)
+    check("S1.8.5 重定位同时覆盖用户空间与平铺缓冲两条路径",
+          "pe_apply_relocs(pml4, NULL" in pe and "pe_apply_relocs(NULL, dst" in pe)
     check("S1.7 kmain 有 mp 与 pe 命令", '"mp"' in kmain and '"pe"' in kmain)
     check("S1.7 banner 标 Stage1.7+（含 1.8.x 迭代）",
           "Stage1.7" in kmain or "Stage1.8" in kmain)
