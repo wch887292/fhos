@@ -39,7 +39,7 @@ static void print_banner(void)
 {
     console_set_color(0x0B, 0x00);
     console_puts("============================================================\n");
-    console_puts("   FhOS 0.1.1  (Stage1.8.1) 64-bit LONG MODE\n");
+    console_puts("   FhOS 0.1.2  (Stage1.8.2) 64-bit LONG MODE\n");
     console_puts("   Independent Kernel | x86-64 | Writable FAT32 | Multi-Process CR3 Switch\n");
     console_puts("============================================================\n");
     console_set_color(0x0F, 0x00);
@@ -85,10 +85,11 @@ static void do_cat(const char *name)
 static void do_command(const char *cmd)
 {
     if (strcmp(cmd, "help") == 0) {
-        console_puts("commands: help  info  mem  disk  ticks  cpu  clear  reboot  user  mp  pe\n");
+        console_puts("commands: help  info  mem  disk  ticks  cpu  clear  reboot  user  mp  pe  heap\n");
         console_puts("  user  - launch ring3 test program in its own address space\n");
         console_puts("  mp    - 4 concurrent ring3 processes, scheduler switches CR3\n");
-        console_puts("  pe    - load EXEC.EXE (PE32+ image) from FAT32, run at ring3\n");
+        console_puts("  pe [NAME] - load a PE32+ image from FAT32 (default EXEC.EXE), run at ring3\n");
+        console_puts("  heap  - ring3 walks whole 32MB heap, pages faulted in on demand\n");
         console_puts("  ls    - list root directory of the mounted FAT32 volume\n");
         console_puts("  write <NAME> <TEXT> - create/overwrite a file, flushed to disk\n");
         console_puts("  cat <NAME> - dump a file from the mounted volume\n");
@@ -121,11 +122,31 @@ static void do_command(const char *cmd)
         while (*p == ' ') p++;
         if (i == 0) { console_puts("usage: write <NAME> <TEXT>\n"); return; }
         fat32_write_file_console(fname, p);
-    } else if (strcmp(cmd, "pe") == 0) {
+    } else if (strcmp(cmd, "heap") == 0) {
         int rc;
-        console_puts("loading EXEC.EXE (PE32+) from FAT32 volume...\n");
-        rc = umsched_run_pe("EXEC.EXE");
-        if (rc != 0) console_printf("pe: failed rc=%d\n", rc);
+        console_puts("running ring3 heap test (demand paging)...\n");
+        rc = umsched_heap_demo();
+        if (rc != 0) console_printf("heap: failed rc=%d\n", rc);
+    } else if (strcmp(cmd, "pe") == 0 || strncmp(cmd, "pe ", 3) == 0) {
+        /* pe [NAME]：缺省 EXEC.EXE，可指定卷上其它映像（如 BIG.EXE） */
+        char pename[16];
+        const char *src = (cmd[2] == ' ') ? cmd + 3 : "EXEC.EXE";
+        u32 i = 0;
+
+        while (*src == ' ') src++;
+        while (src[i] && i < sizeof(pename) - 1) {
+            char ch = src[i];
+            if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+            pename[i++] = ch;
+        }
+        pename[i] = 0;
+        if (i == 0) { console_puts("usage: pe [NAME]\n"); return; }
+
+        console_printf("loading %s (PE32+) from FAT32 volume...\n", pename);
+        {
+            int rc = umsched_run_pe(pename);
+            if (rc != 0) console_printf("pe: failed rc=%d\n", rc);
+        }
     } else if (strcmp(cmd, "info") == 0) {
         char buf[220];
         kernel_status(buf, sizeof(buf));

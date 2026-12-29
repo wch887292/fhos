@@ -29,8 +29,10 @@ _start64:
     xorq    %rax, %rax
     rep     stosb
 
-    /* 内核栈（镜像预留区之外，0x5D000） */
-    movq    $0x5D000, %rsp
+    /* 内核栈放进 .bss（Stage1.8.2）：以前写成固定的一个裸地址（在 _kernel64_end 之外），PMM 会当空闲页发出去 —— 页分配一多
+     * 就把自己的栈踩了（Stage1.8.2 堆测试 2048 次分配直接踩爆）。
+     * 放进 .bss 后栈落在内核保留区内，PMM 自然避开。 */
+    movq    $boot_stack_top, %rsp
     movq    %rsp, %rbp
 
     call    kmain64
@@ -39,3 +41,10 @@ _start64:
     cli
     hlt
     jmp     1b
+
+/* 内核启动栈：12KB，位于 .bss 内，随镜像一起被 PMM 保留 */
+.section .bss
+.align 16
+boot_stack:
+    .skip 0x3000
+boot_stack_top:

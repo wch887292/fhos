@@ -19,6 +19,7 @@
  * ============================================================ */
 
 #include "kernel.h"
+#include "usermode.h"
 
 #define PG_P    0x001u
 #define PG_RW   0x002u
@@ -38,6 +39,7 @@ static u64 pd_tables[PD_COUNT][512]          __attribute__((aligned(4096)));
 static u64 virt_pml4_index(u64 virt) { return virt >> 39; }
 static u64 virt_pdpt_index(u64 virt) { return (virt >> 30) & 0x1FF; }  /* 1GB */
 static u64 virt_pd_index(u64 virt)   { return (virt >> 21) & 0x1FF; }  /* 2MB */
+static u64 virt_pt_index(u64 virt)   { return (virt >> 12) & 0x1FF; }  /* 4KB */
 
 void paging_reload_cr3(void)
 {
@@ -331,6 +333,148 @@ int paging_map_user_in(u64 *pml4, u64 virt, u64 phys, u64 len)
     return 0;
 }
 
+/* ============================================================
+ * Stage1.8.2：4KB 页 + 按需分页
+ *
+ * 2MB 大页的问题很直接：一个 PE 映像再小也要吃掉 2MB 物理页，
+ * 而且映像上限被钉死在 2MB。这里把用户段的叶子层下沉到 PT，
+ * 换代價是每次查表多一级，换来"页可以一页一页地要"。
+ *
+ * 两级并存规则：同一个 PD 项要么是 2MB 大页（PS=1），要个 4KB
+ * 页表；不能混。用户段里 映像/堆 走 4KB，栈仍走 2MB 大页。
+ * ============================================================ */
+
+/* 走到用户段某地址的 PD；create=1 时按需补 PDPT/PD。返回值：
+ *  PD 指针 / (u64*)1 表示这里已经是大页 / NULL 表示越界或分配失败 */
+static u64 *user_pd(u64 *pml4, u64 virt, int create)
+{
+    u64 pi = virt_pml4_index(virt), gi = virt_pdpt_index(virt);
+    u64 e;
+    u64 *pdpt, *pd;
+    void *p;
+
+    if (pi != USER_PML4_INDEX) return NULL;
+
+    e = pml4[pi];
+    if (!(e & PG_P)) {
+        if (!create) return NULL;
+        p = pmm_alloc_page();
+        if (!p) return NULL;
+        memset(p, 0, 4096);
+        pml4[pi] = ((u64)p | PG_P | PG_RW | PG_US);
+        e = pml4[pi];
+    }
+    pdpt = (u64 *)(e & ~0xFFFULL);
+
+    e = pdpt[gi];
+    if (!(e & PG_P)) {
+        if (!create) return NULL;
+        p = pmm_alloc_page();
+        if (!p) return NULL;
+        memset(p, 0, 4096);
+        pdpt[gi] = ((u64)p | PG_P | PG_RW | PG_US);
+        e = pdpt[gi];
+    }
+    if (e & PG_PS) return (u64 *)1;          /* 已经是 2MB 大页 */
+    (void)pd;
+    return (u64 *)(e & ~0xFFFULL);
+}
+
+/* 在用户段挂一个 4KB 页。virt/phys 必须 4KB 对齐，virt 落在 PML4[1]。 */
+int paging_map_user_4k(u64 *pml4, u64 virt, u64 phys, u64 flags)
+{
+    u64 *pd, *pt, e;
+    u64 mi = virt_pd_index(virt), ti = virt_pt_index(virt);
+    void *p;
+
+    if (!pml4) return -1;
+    if ((virt | phys) & 0xFFFULL) return -2;
+    if (virt_pml4_index(virt) != USER_PML4_INDEX) return -3;
+
+    pd = user_pd(pml4, virt, 1);
+    if (!pd) return -4;
+    if (pd == (u64 *)1) return -5;           /* 这里已是大页，不能混 */
+
+    e = pd[mi];
+    if (e & PG_PS) return -5;
+    if (!(e & PG_P)) {
+        p = pmm_alloc_page();
+        if (!p) return -6;
+        memset(p, 0, 4096);
+        pd[mi] = ((u64)p | PG_P | PG_RW | PG_US);
+        e = pd[mi];
+    }
+    pt = (u64 *)(e & ~0xFFFULL);
+    pt[ti] = (phys & ~0xFFFULL) | PG_P | PG_US | (flags & (PG_RW));
+    return 0;
+}
+
+/* 反查用户虚拟地址对应的物理页（按需复制数据到用户空间时要用）。
+ * 返回 0 表示没有映射（或这里是大页）。 */
+u64 paging_user_phys(u64 *pml4, u64 virt)
+{
+    u64 *pd, *pt, e;
+
+    if (!pml4) return 0;
+    pd = user_pd(pml4, virt, 0);
+    if (!pd || pd == (u64 *)1) return 0;
+    e = pd[virt_pd_index(virt)];
+    if (!(e & PG_P) || (e & PG_PS)) return 0;
+    pt = (u64 *)(e & ~0xFFFULL);
+    e = pt[virt_pt_index(virt)];
+    if (!(e & PG_P)) return 0;
+    return e & ~0xFFFULL;
+}
+
+/* TLB 单页失效：映射改了这一页之后必须显式清，否则同一页反复缺页 */
+void paging_invlpg(u64 virt)
+{
+#ifndef FHOS_HOST_TEST
+    __asm__ volatile("invlpg (%0)" : : "r"(virt) : "memory");
+#else
+    (void)virt;
+#endif
+}
+
+static u32 demand_faults = 0;
+
+u32 paging_demand_faults(void)
+{
+    return demand_faults;
+}
+
+/* 缺页补页：只认用户堆区间（[USER_HEAP_BASE, +USER_HEAP_MAX)）。
+ * 别处的缺页一律交回调用方按"真故障"处理 —— 按需分配不能顺手
+ * 把任意野地址也映射上，那等于把隔离拆了。 */
+int paging_user_fault_fix(u64 *pml4, u64 addr)
+{
+    u64 va = addr & ~0xFFFULL;
+    void *p;
+    int rc;
+
+    if (!pml4) return -1;
+    if (addr < USER_HEAP_BASE) return -1;
+    if (addr >= USER_HEAP_BASE + USER_HEAP_MAX) return -1;
+
+    p = pmm_alloc_page();
+    if (!p) return -2;
+    memset(p, 0, 4096);
+
+    rc = paging_map_user_4k(pml4, va, (u64)p, PG_RW);
+    if (rc != 0) {
+        klog("demand: map FAILED va=0x%x%08x rc=%d", (u32)(va >> 32), (u32)va, rc);
+        pmm_free_page(p);
+        return -3;
+    }
+
+    demand_faults++;
+    if (demand_faults <= 4 || (demand_faults % 512) == 0)
+        klog("demand: #%u va=0x%x%08x -> phys=0x%x",
+             demand_faults, (u32)(va >> 32), (u32)va, (u32)(u64)p);
+    paging_invlpg(va);
+    return 0;
+}
+
 /* 切到指定地址空间（写 CR3，同时刷新 TLB） */
 void paging_switch_cr3(u64 *pml4)
 {
@@ -356,7 +500,25 @@ void paging_destroy_user_space(u64 *pml4)
         pdpt = (u64 *)(e & ~0xFFFULL);
         for (gi = 0; gi < 512; gi++) {
             u64 pe = pdpt[gi];
-            if (pe & PG_P) pmm_free_page((void *)(pe & ~0xFFFULL));
+            u64 *pd;
+            u32 mi;
+
+            if (!(pe & PG_P)) continue;
+            pd = (u64 *)(pe & ~0xFFFULL);
+
+            /* 走 PT 的那些 PD 项：先还 4KB 叶子页，再还 PT 本身；
+             * PS=1 的 2MB 页由调用方（代码页/栈页）自己还，不能在这儿动。 */
+            for (mi = 0; mi < 512; mi++) {
+                u64 de = pd[mi];
+                u64 *pt;
+                u32 ti;
+                if (!(de & PG_P) || (de & PG_PS)) continue;
+                pt = (u64 *)(de & ~0xFFFULL);
+                for (ti = 0; ti < 512; ti++)
+                    if (pt[ti] & PG_P) pmm_free_page((void *)(pt[ti] & ~0xFFFULL));
+                pmm_free_page(pt);
+            }
+            pmm_free_page(pd);
         }
         pmm_free_page(pdpt);
     }

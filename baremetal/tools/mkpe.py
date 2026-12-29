@@ -21,13 +21,20 @@ def align_up(v, a):
     return (v + a - 1) // a * a
 
 
-def build(code: bytes) -> bytes:
+def build(code: bytes, image_bytes: int = 0) -> bytes:
     num_sections = 1
     text_va = SEC_ALIGN
     text_raw = FILE_ALIGN
     headers_size = align_up(0x40 + 4 + 20 + 240 + 40 * num_sections, FILE_ALIGN)
     raw_size = align_up(len(code), FILE_ALIGN)
     size_of_image = align_up(text_va + len(code), SEC_ALIGN)
+    # --image-mb：把 SizeOfImage 撑到指定大小（文件本身不变大）。
+    # 用来验证 loader 是按 4KB 页铺开映像，而不是要求"映像 ≤ 2MB"。
+    if image_bytes:
+        need = align_up(image_bytes, SEC_ALIGN)
+        if need < size_of_image:
+            raise SystemExit(f"--image-mb 太小：映像至少需要 {size_of_image} 字节")
+        size_of_image = need
 
     out = bytearray(b"\x00" * headers_size)
     # --- DOS 头 ---
@@ -80,15 +87,19 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--in", dest="src", required=True)
     ap.add_argument("--out", dest="dst", required=True)
+    ap.add_argument("--image-mb", dest="image_mb", type=int, default=0,
+                    help="把映像大小撑到 N MB（验证 32MB 上限与按页铺开）")
     a = ap.parse_args()
     with open(a.src, "rb") as f:
         code = f.read()
     if not code:
         raise SystemExit("empty input")
-    data = build(code)
+    data = build(code, a.image_mb * 1024 * 1024)
     with open(a.dst, "wb") as f:
         f.write(data)
-    print(f"[ok] {a.dst} {len(data)} bytes (PE32+, image base 0x{IMAGE_BASE:x})")
+    img = struct.unpack_from("<I", data, 0x44 + 20 + 56)[0]
+    print(f"[ok] {a.dst} {len(data)} bytes (PE32+, image base 0x{IMAGE_BASE:x}, "
+          f"image {img} bytes = {img / 1048576:.1f} MB)")
 
 
 if __name__ == "__main__":

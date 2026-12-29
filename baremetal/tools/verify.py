@@ -485,8 +485,9 @@ def check_stage15(base):
     # ---- 用户态加载：地址规划 ----
     check("用户代码映射在 0x8000000000（PML4[1] 槽）",
           "USER_CODE_VADDR   0x0000008000000000ULL" in umh)
-    check("用户栈映射在 0x8000200000", "USER_STACK_BASE   0x0000008000200000ULL" in umh)
-    check("用户栈顶为 0x8000400000", "USER_STACK_TOP    0x0000008000400000ULL" in umh)
+    check("用户栈映射在 0x8000200000（PML4[1] 段内）",
+          "USER_STACK_BASE   0x000000803FE00000ULL" in umh)
+    check("用户栈顶为 0x8040000000", "USER_STACK_TOP    0x0000008040000000ULL" in umh)
     check("进入 ring3 前设置 TSS.RSP0", "tss_set_rsp0(" in um)
     check("进入 ring3 前挂起轮转调度", "sched_set_enabled(0)" in um)
     check("nt_log 地址白名单取自用户段宏",
@@ -634,6 +635,7 @@ def check_stage17(base):
 
     ahci, fat32 = src("kernel64/ahci.c"), src("kernel64/fat32.c")
     thr, ums, pe = src("kernel64/thread.c"), src("kernel64/umsched.c"), src("kernel64/pe.c")
+    thrh = src("kernel64/thread.h")
     kmain, sp = src("kernel64/kmain64.c"), src("kernel64/context.S")
     mkf = src("tools/mkfat32.py")
 
@@ -647,7 +649,12 @@ def check_stage17(base):
     check("S1.7 调度器切换写 CR3", "paging_switch_cr3" in thr and "active_cr3" in thr)
     check("S1.7 切换同时换 TSS.RSP0 与 SYSCALL 栈",
           "tss_set_rsp0" in thr and "syscall_set_kernel_stack" in thr)
-    check("S1.7 新建线程栈预置 6 个寄存器槽", "sp -= 6" in thr)
+    check("S1.7 新建线程栈预置 6 寄存器槽 + 入口地址（7 槽）",
+          "sp -= 7" in thr and "sp[6] = (u64)entry" in thr)
+    check("S1.7 switch_to 依赖 thread.rsp 位于偏移 0",
+          "__builtin_offsetof(struct thread, rsp) == 0" in thrh)
+    check("S1.7 sched_switch 切换前更新 current",
+          "current = next;" in thr)
     check("S1.7 就绪链表摘除时同步 ready_head", "ready_head = t->next" in thr)
     check("S1.7 ring3 线程入口 user_thread_stub", "user_thread_stub" in sp)
     check("S1.7 umsched 每进程独立 PML4 与回收",
@@ -709,6 +716,84 @@ def check_stage181(base):
     check("S1.8.1 控制台 write 命令", '"write "' in kmain)
 
 
+def check_stage182(base):
+    """Stage1.8.2：4KB 页 + 按需分页 + 用户态堆"""
+    import re
+    pg = _src(base, "kernel64/paging64.c")
+    umh = _src(base, "kernel64/usermode.h")
+    idt = _src(base, "kernel64/idt.c")
+    peh = _src(base, "kernel64/pe.h")
+    pec = _src(base, "kernel64/pe.c")
+    um = _src(base, "kernel64/umsched.c")
+    sch = _src(base, "kernel64/syscall.h")
+    scc = _src(base, "kernel64/syscall.c")
+    km = _src(base, "kernel64/kmain64.c")
+    hy = _src(base, "user/heap_prog.S")
+
+    # ---- 地址空间重排：映像 32MB + 堆 32MB + 栈在 PD[511] ----
+    check("S1.8.2 映像区 32MB 上限", "USER_CODE_MAX     0x0000000002000000ULL" in umh)
+    check("S1.8.2 堆起点 0x8020000000", "USER_HEAP_BASE    0x0000008020000000ULL" in umh)
+    check("S1.8.2 堆上限 32MB", "USER_HEAP_MAX     0x0000000002000000ULL" in umh)
+
+    # ---- 4KB 页：PT 层被真正走通 ----
+    check("S1.8.2 有 PT 索引 virt_pt_index", "static u64 virt_pt_index(u64 virt)" in pg)
+    check("S1.8.2 PD 按需补建 PDPT/PD", "static u64 *user_pd(u64 *pml4, u64 virt, int create)" in pg)
+    check("S1.8.2 PT 按需分配", re.search(r"pd\[mi\] = \(\(u64\)p \| PG_P \| PG_RW \| PG_US\)", pg) is not None)
+    check("S1.8.2 4KB 叶子映射接口", "int paging_map_user_4k(u64 *pml4" in pg)
+    check("S1.8.2 拒绝与大页混用", pg.count("return -5;") >= 2)
+    check("S1.8.2 反查物理页（铺节数据用）", "u64 paging_user_phys(u64 *pml4, u64 virt)" in pg)
+    check("S1.8.2 改映射后 invlpg 刷单页 TLB", "invlpg (%0)" in pg)
+
+    # ---- 按需分页：只补堆区间 ----
+    check("S1.8.2 缺页补页函数", "int paging_user_fault_fix(u64 *pml4, u64 addr)" in pg)
+    check("S1.8.2 补页限定在堆区间内（下限）", "if (addr < USER_HEAP_BASE) return -1;" in pg)
+    check("S1.8.2 补页限定在堆区间内（上限）",
+          "if (addr >= USER_HEAP_BASE + USER_HEAP_MAX) return -1;" in pg)
+    check("S1.8.2 补页计数 paging_demand_faults", "u32 paging_demand_faults(void)" in pg)
+    check("S1.8.2 #PF 且 P=0 才补页（P=1 是越权）",
+          "n == 14 && !(r->err_code & 1)" in idt)
+    check("S1.8.2 补页成功后直接返回重试指令",
+          re.search(r"paging_user_fault_fix\(pml4, cr2\)", idt) is not None
+          and re.search(r"if \(frc == 0\) return;", idt) is not None)
+
+    # ---- 回收：PT 叶子页要还 ----
+    check("S1.8.2 销毁空间时回收 4KB 叶子页",
+          "for (ti = 0; ti < 512; ti++)" in pg and "pmm_free_page((void *)(pt[ti] & ~0xFFFULL))" in pg)
+
+    # ---- PE：32MB 上限 + 按页铺开 ----
+    check("S1.8.2 PE 映像上限提到 32MB", "PE_MAX_IMAGE     0x2000000ULL" in peh)
+    check("S1.8.2 pe_map_into 接口", "int pe_map_into(u64 *pml4" in peh)
+    check("S1.8.2 pe_map_into 按 4KB 页分配", "off += 4096u" in pec)
+    check("S1.8.2 节数据逐页翻译物理地址后写入", "pe_copy_into_image" in pec)
+    check("S1.8.2 pe_load 旧路径保留（宿主测试仍在用）",
+          "int pe_load(const u8 *src, u64 file_size, u8 *dst" in pec)
+
+    # ---- 调度器：PE 走 pe_map_into，代码页不再是 2MB ----
+    check("S1.8.2 run_pe 改用 pe_map_into", "pe_map_into(p->pml4, file_pa, total" in um)
+    check("S1.8.2 run_pe 不再预装 2MB 映像页", "img_pa" not in um)
+    check("S1.8.2 回收时区分 2MB 代码页与 4KB 铺页", "if (r->code_pa) pmm_free_2m" in um)
+    check("S1.8.2 heap 演示入口", "int umsched_heap_demo(void)" in um)
+
+    # ---- 系统调用：堆边界可问 ----
+    check("S1.8.2 SYS_HEAP_BASE=7", "#define SYS_HEAP_BASE   7" in sch)
+    check("S1.8.2 SYS_HEAP_LIMIT=8", "#define SYS_HEAP_LIMIT  8" in sch)
+    check("S1.8.2 SYS_PGFAULT=9", "#define SYS_PGFAULT     9" in sch)
+    check("S1.8.2 Nt 表挂上三条", "[SYS_HEAP_BASE]   = nt_heap_base" in scc)
+
+    # ---- 用户程序与控制台 ----
+    check("S1.8.2 堆程序问内核要边界", "movq $7, %rax" in hy and "movq $8, %rax" in hy)
+    check("S1.8.2 堆程序逐页写校验", "shlq $12, %rax" in hy)
+    check("S1.8.2 控制台 heap 命令", 'strcmp(cmd, "heap") == 0' in km)
+    check("S1.8.2 banner 标 Stage1.8.2", "Stage1.8.2" in km)
+
+    # ---- 内核栈必须落在 PMM 保留区内（否则大量分页会把栈踩掉）----
+    ent = _src(base, "kernel64/entry64.S")
+    check("S1.8.2 内核栈进 .bss（不再用裸地址 0x5D000）",
+          "boot_stack_top" in ent and "0x5D000" not in ent)
+    check("S1.8.2 内核栈在 .bss 段内", ".section .bss" in ent and ".skip 0x3000" in ent)
+    check("S1.8.2 PMM 保留到 _kernel64_end", "_kernel64_end + PAGE_SIZE - 1" in _src(base, "kernel64/pmm.c"))
+
+
 def main():
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     check_elf(os.path.join(base, "build/boot32.elf"), False,
@@ -740,10 +825,11 @@ def main():
     check_user_prog(base)
     check_stage17(base)
     check_stage181(base)
+    check_stage182(base)
     check_hosttests(base)
 
     print("=" * 62)
-    print("FhOS Stage1.8.1 验证（可写文件系统 + 多进程 + PE）")
+    print("FhOS Stage1.8.2 验证（4KB 按需分页 + 32MB 映像 + 用户堆）")
     print("=" * 62)
     passed = 0
     for name, ok, detail in results:

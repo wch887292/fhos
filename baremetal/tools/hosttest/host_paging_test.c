@@ -28,6 +28,8 @@ static u64 g_e820[4][2] = {
     { 0x0000000100000000ULL, 0x0000000100000000ULL },  /* 4GB 起 4GB */
     { 0, 0 }
 };
+/* 日志在宿主测试里没有串口，吞掉即可 */
+void klog(const char *fmt, ...) { (void)fmt; }
 u64 pmm_e820_count(void) { return 3; }
 int pmm_e820_region(u64 i, u64 *base, u64 *len)
 {

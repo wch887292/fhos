@@ -21,6 +21,9 @@
  * 并发运行到全部结束，回收耗时统计与全部资源。成功返回 0。 */
 int umsched_demo(void);
 
+/* Stage1.8.2 演示：跑用户态堆压力程序（逐页缺页补页），阻塞到结束。 */
+int umsched_heap_demo(void);
+
 /* 从 FAT32 卷里读一个 PE32+ 映像装载并以 ring3 执行（阻塞到结束）。 */
 int umsched_run_pe(const char *file);
 

@@ -11,6 +11,9 @@
 #define SYS_READ_FILE   4
 #define SYS_WRITE_FILE  5
 #define SYS_LOG         6      /* rdi = 用户态字符串地址，内核打印 */
+#define SYS_HEAP_BASE   7      /* 返回用户态堆起点（Stage1.8.2） */
+#define SYS_HEAP_LIMIT  8      /* 返回用户态堆上限（不含） */
+#define SYS_PGFAULT     9      /* 返回累计按需补页次数（诊断） */
 
 void syscall_init(void);
 

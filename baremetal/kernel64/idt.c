@@ -149,14 +149,41 @@ void interrupt_handler(struct regs *r)
     if (n < 32) {
         if (n == 3) return;                       /* int3 调试断点 */
         /* 来自 ring3 的异常：进程终止，内核存活 */
-        if ((r->cs & 3) == 3) { kuser_fault(r); return; }
+        if ((r->cs & 3) == 3) {
+            /* Stage1.8.2 按需分页：缺页（err.P=0）且地址在用户堆区间时
+             * 补一页就返回，硬件会用同一条指令重试，用户态完全无感。
+             * err.P=1 是权限故障，绝不能补页 —— 那是越权访问。 */
+            if (n == 14 && !(r->err_code & 1)) {
+                u64 cr2 = 0;
+                struct thread *t = current_thread();
+                u64 *pml4 = (t && t->proc) ? t->proc->pml4 : NULL;
+                __asm__ volatile("movq %%cr2, %0" : "=r"(cr2));
+                {
+                    int frc = paging_user_fault_fix(pml4, cr2);
+                    if (frc == 0) return;
+                    if (paging_demand_faults() < 4)
+                        klog("fault: could not fix cr2=0x%x (rc=%d)",
+                             (u32)cr2, frc);
+                }
+            }
+            kuser_fault(r); return;
+        }
         kernel_panic(exception_names[n], r);
         return;
     }
 
     if (n == 32) {
+        /* EOI 必须在下一次可能发生线程切换之前发：一旦 scheduler_tick()
+         * 把 CPU 切到别的线程，本处理函数要等很久才会回来收尾，PIC 迟迟
+         * 收不到 EOI 就再也不来 tick 了。 */
+        pic_eoi(0);
         pit_tick();
+        /* 进入中断门时 CPU 清了 IF；若在这个上下文里切线程，目标线程
+         * （尤其 idle 的 hlt 循环）会带着 IF=0 跑，永远等不到中断。
+         * 切之前先开中断。 */
+        sti();
         scheduler_tick();          /* 时间片递减 + 用完重调度 */
+        return;
     }
     else if (n == 33) keyboard_on_irq();
     else if (n == 36) fhrpc_on_serial_irq();

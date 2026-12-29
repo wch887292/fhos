@@ -21,6 +21,9 @@
 
 #define PAGE_2M          0x200000ULL
 
+/* 独占式运行的用户程序是正常退出（SYS_THREAD_EXIT）还是异常终止 */
+int kuser_clean_exit = 0;
+
 /* 由 ld -r -b binary 生成的二进制符号 */
 extern const u8 _binary_user_prog_bin_start[];
 extern const u8 _binary_user_prog_bin_end[];
@@ -91,19 +94,24 @@ int usermode_start(void)
          (u32)(USER_CODE_VADDR >> 32), (u32)USER_CODE_VADDR,
          (u32)(USER_STACK_TOP >> 32), (u32)USER_STACK_TOP);
 
-    rc = usermode_run(root, USER_CODE_VADDR, USER_STACK_TOP);
+    *(u64 *)((u8 *)stack_pa + PAGE_2M - 8) = 0;   /* mode=0：内核写在栈顶前一格 */
+    kuser_clean_exit = 0;
+    rc = usermode_run(root, USER_CODE_VADDR, USER_STACK_TOP - 8);
 
     /* --- 只有用户进程异常终止才会回到这里 --- */
     paging_reload_cr3();          /* 切回内核地址空间 */
     proc_set_current(NULL);
     proc_release(p);              /* 摘掉 PCB 记录 */
     paging_destroy_user_space(root);   /* 回收 PML4/PDPT/PD 三层页 */
-    pmm_free_page(code_pa);            /* 用户代码/栈物理页一并释放 */
-    pmm_free_page(stack_pa);
+    pmm_free_2m(code_pa);              /* 这两块当初是 pmm_alloc_2m 拿的，必须按 2MB 还 */
+    pmm_free_2m(stack_pa);
 
     sched_set_enabled(1);
     sti();
 
-    klog("usermode: process terminated (rc=%d), kernel still alive", (int)rc);
+    if (kuser_clean_exit)
+        klog("usermode: user program exited cleanly (syscall), kernel alive");
+    else
+        klog("usermode: process terminated (rc=%d), kernel still alive", (int)rc);
     return 0;
 }

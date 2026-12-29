@@ -13,9 +13,17 @@
  *   - 用户段整槽私有，进程销毁时一次性回收
  * ============================================================ */
 
-#define USER_CODE_VADDR   0x0000008000000000ULL   /* 代码页，2MB */
-#define USER_STACK_BASE   0x0000008000200000ULL   /* 栈页，2MB */
-#define USER_STACK_TOP    0x0000008000400000ULL   /* 栈顶（栈向下增长） */
+/* Stage1.8.2 起的用户空间布局（PD 索引是注释里的核对口径）：
+ *   代码/映像  0x8000000000 .. +32MB      PD[0..15]  PE 映像按节铺 4KB 页
+ *   堆         0x8020000000 .. +32MB      PD[16..31] 访问即缺页补 4KB 页
+ *   栈         0x803FE00000 .. 0x8040000000  PD[511]  2MB 大页
+ * 三段都在 PDPT[0] 这 1GB 窗口内，互不重叠。 */
+#define USER_CODE_VADDR   0x0000008000000000ULL   /* 映像基址 */
+#define USER_CODE_MAX     0x0000000002000000ULL   /* 32MB 映像上限 */
+#define USER_HEAP_BASE    0x0000008020000000ULL   /* 用户态堆起点 */
+#define USER_HEAP_MAX     0x0000000002000000ULL   /* 32MB 堆上限 */
+#define USER_STACK_BASE   0x000000803FE00000ULL   /* 栈页 2MB 大页（PD 窗口最后一格） */
+#define USER_STACK_TOP    0x0000008040000000ULL   /* 栈顶（向下增长） */
 
 /* 启动第一个 ring3 用户程序。
  * 成功进 ring3 后不返回；用户进程异常终止时返回 0（内核已恢复）。

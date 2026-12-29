@@ -8,6 +8,7 @@
 #include "usermode.h"
 #include "proc.h"
 #include "thread.h"
+#include "usermode.h"
 
 extern void syscall_entry(void);
 
@@ -47,13 +48,26 @@ static u64 nt_get_pid(u64 a, u64 b, u64 c, u64 d, u64 e)
 static u64 nt_yield(u64 a, u64 b, u64 c, u64 d, u64 e)
 {
     (void)a; (void)b; (void)c; (void)d; (void)e;
-    schedule();
+    /* 独占式 usermode_start()（sched 关闭）里没有别的线程可切：
+     * 此时真调 schedule() 会把 CPU 交出去且回不来，用户程序就"卡死"。
+     * 并发路径（mp/pe/heap）里 sched 开启，才真正让出时间片。 */
+    if (sched_is_enabled()) schedule();
     return 0;
 }
+
+extern void kuser_abort_user(void) __attribute__((noreturn));
+extern int kuser_clean_exit;
 
 static u64 nt_thread_exit(u64 a, u64 b, u64 c, u64 d, u64 e)
 {
     (void)a; (void)b; (void)c; (void)d; (void)e;
+    /* 独占式 usermode_start() 里 current 是 kmain 自己，走 thread_exit()
+     * 会把自己的线程标 DEAD 再调度，内核就再也回不到命令行。
+     * 正确做法是丢弃用户上下文、回到 usermode_run() 的调用点。 */
+    if (!sched_is_enabled()) {
+        kuser_clean_exit = 1;
+        kuser_abort_user();          /* 不返回 */
+    }
     thread_exit();
     return 0;
 }
@@ -68,6 +82,26 @@ static u64 nt_write_file(u64 a, u64 b, u64 c, u64 d, u64 e)
 {
     (void)a; (void)b; (void)c; (void)d; (void)e;
     return (u64)-1;            /* 只读骨架，写入留后续阶段 */
+}
+
+/* 用户态堆边界：用户程序据此算可用堆大小，不需要自己猜常量 */
+static u64 nt_heap_base(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    klog("syscall: heap base queried by pid=%u", (u32)(current_thread() && current_thread()->proc ? current_thread()->proc->pid : 0));
+    return USER_HEAP_BASE;
+}
+
+static u64 nt_heap_limit(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    return USER_HEAP_BASE + USER_HEAP_MAX;
+}
+
+static u64 nt_pgfault(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    return (u64)paging_demand_faults();
 }
 
 /* 打印一段用户态字符串。来源是不可信的用户地址，先做边界保护。 */
@@ -98,6 +132,7 @@ static u64 nt_log(u64 a, u64 b, u64 c, u64 d, u64 e)
     }
     buf[i] = 0;
     console_puts(buf);
+    serial_puts(buf);      /* 串口同步一份，实机取证不用看屏幕 */
     return i;
 }
 
@@ -111,6 +146,9 @@ static sys_fn sys_table[] = {
     [SYS_READ_FILE]   = nt_read_file,
     [SYS_WRITE_FILE]  = nt_write_file,
     [SYS_LOG]         = nt_log,
+    [SYS_HEAP_BASE]   = nt_heap_base,
+    [SYS_HEAP_LIMIT]  = nt_heap_limit,
+    [SYS_PGFAULT]     = nt_pgfault,
 };
 
 #define SYS_COUNT (sizeof(sys_table) / sizeof(sys_table[0]))

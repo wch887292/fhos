@@ -82,10 +82,12 @@ static void setup_initial_stack(struct thread *t, void (*entry)(void))
     /* switch_to 会先 pop 6 个被调用者保存寄存器，再 ret。
      * 新建线程的栈必须把这 6 个槽位一起摆好，否则 ret 取到垃圾地址
      * （首次切到 kernel 线程时必现三重故障）。 */
-    sp -= 6;
+    /* 内存由低到高必须排成：6 个被调用者保存寄存器 → 入口地址。
+     * switch_to 先 pop 6 个（r15..rbp），再 ret 取入口地址；
+     * 反过来的话 ret 会取到 0，直接跳空地址异常。 */
+    sp -= 7;
     sp[0] = sp[1] = sp[2] = sp[3] = sp[4] = sp[5] = 0;
-    sp--;
-    *sp = (u64)entry;
+    sp[6] = (u64)entry;
     t->rsp = sp;
 }
 
@@ -103,7 +105,7 @@ struct thread *thread_create(struct process *proc, void (*entry)(void),
     }
     if (!t) return NULL;
 
-    void *stack = pmm_alloc_page();
+    void *stack = pmm_alloc_pages(KERNEL_STACK_PAGES);
     if (!stack) return NULL;
 
     t->tid = next_tid++;
@@ -179,6 +181,78 @@ void sched_adopt(struct thread *t)
     list_add_tail(t);
 }
 
+/* ---------- kmain 主流程的 TCB ----------
+ * kmain 不是 thread_create 出来的，但也必须是个"合法线程"，否则调度器
+ * 第一次切走就回不来。这里把它收进调度器内部管理，并额外提供
+ * sched_resync_main()：命令等待循环每轮都把 kmain 上下文拉回干净状态，
+ * 不再依赖一个可能被别处写坏的静态结构体（Stage1.8.2 就绪链表损坏的修法）。 */
+
+static struct thread kmain_thread;
+static int kmain_registered = 0;
+
+static int list_contains(struct thread *t)
+{
+    struct thread *p;
+    int n = 0;
+
+    if (!ready_head || !t) return 0;
+    p = ready_head;
+    while (p && n <= MAX_THREADS + 2) {
+        if (p == t) return 1;
+        p = p->next;
+        if (p == ready_head) break;
+        n++;
+    }
+    return 0;
+}
+
+struct thread *sched_main_thread(void)
+{
+    return kmain_registered ? &kmain_thread : NULL;
+}
+
+struct thread *sched_register_main(void)
+{
+    struct thread *m = &kmain_thread;
+
+    if (kmain_registered) return m;
+
+    memset(m, 0, sizeof(*m));
+    m->tid = 0xFFFFFFFFu;                 /* 不占线程池槽位 */
+    m->state = THREAD_RUNNING;
+    m->cr3 = 0;                           /* 0 = 内核地址空间 */
+    m->kstack_top = tss_get_rsp0();
+    m->slice = 0xFFFFFFFFu;
+    m->is_user = 0;
+    memcpy(m->name, "kmain", 6);
+
+    kmain_registered = 1;
+    if (!current) current = m;
+    if (!list_contains(m)) list_add_tail(m);
+    return m;
+}
+
+/* 只允许在 kmain 自己的栈上调用（命令等待循环里）。
+ * 语义：让"现在跑的就是 kmain"，并保证它在就绪链表里、CR3 是内核页表。 */
+void sched_resync_main(void)
+{
+    struct thread *m = sched_register_main();
+
+    m->state = THREAD_RUNNING;
+    m->slice = 0xFFFFFFFFu;
+    m->cr3 = 0;
+    m->is_user = 0;
+    if (m->name[0] == '\0') memcpy(m->name, "kmain", 6);
+    if (!list_contains(m)) list_add_tail(m);
+    if (current != m) current = m;
+
+    if (m->kstack_top) {
+        tss_set_rsp0(m->kstack_top);
+        syscall_set_kernel_stack(m->kstack_top);
+    }
+    paging_reload_cr3();
+}
+
 void thread_exit(void)
 {
     if (current) {
@@ -240,6 +314,10 @@ static void sched_switch(struct thread *prev, struct thread *next)
         tss_set_rsp0(next->kstack_top);
         syscall_set_kernel_stack(next->kstack_top);
     }
+    /* current 必须在这里就指到目标线程：scheduler_tick() 靠 current->slice
+     * 递减来触发重调度，idle 若沿用旧的 current，就永远扣的是别人的时间片，
+     * tick 再也轮不到别人（表现为系统停住但时钟还在跑）。 */
+    current = next;
     switch_to(prev, next);
 }
 

@@ -134,6 +134,26 @@ void *pmm_alloc_page(void)
     return NULL;
 }
 
+/* 分配 n 个连续 4KB 页（首次适应），用于内核栈等多页连续缓冲区。 */
+void *pmm_alloc_pages(u64 n)
+{
+    u64 i, run = 0, start = 0, j;
+
+    if (n == 0) return NULL;
+    for (i = 1; i < MAX_PAGES; i++) {
+        if (!is_used(i)) {
+            if (run == 0) start = i;
+            if (++run == n) {
+                for (j = start; j < start + n; j++) mark_used(j);
+                return (void *)(start * PAGE_SIZE);
+            }
+        } else {
+            run = 0;
+        }
+    }
+    return NULL;
+}
+
 /* 分配一整块 2MB 对齐、整段空闲的物理内存，并把整段标记为已用。
  * 供需要 2MB 大页映射的用户代码/栈使用：这段物理页必须独占，
  * 否则内核后续分配到其中某一页时会和用户映射撞车。 */

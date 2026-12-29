@@ -41,9 +41,12 @@ BOOT32_OBJS := $(patsubst %.S,$(BUILD)/%.o,$(BOOT32_S)) \
 
 # ---- 用户程序（ring3 测试程序，链接基址 0x8000000000 = PML4[1] 用户槽） ----
 USER_SRC  := user/user_prog.S
+USER_SRC_HEAP := user/heap_prog.S
 USER_ELF  := $(BUILD)/user_prog.elf
 USER_BIN  := $(BUILD)/user_prog.bin
 USER_BLOB := $(BUILD)/user_prog_blob.o
+HEAP_BIN  := $(BUILD)/heap_prog.bin
+HEAP_BLOB := $(BUILD)/heap_prog_blob.o
 
 # ---- kernel64 对象 ----
 KERNEL64_S := kernel64/entry64.S kernel64/isr64.S kernel64/context.S \
@@ -59,12 +62,12 @@ KERNEL64_C := kernel64/kmain64.c kernel64/console.c kernel64/serial.c \
               kernel64/umsched.c kernel64/pe.c
 KERNEL64_OBJS := $(patsubst %.S,$(BUILD)/%.o,$(KERNEL64_S)) \
                  $(patsubst %.c,$(BUILD)/%.o,$(KERNEL64_C)) \
-                 $(USER_BLOB)
+                 $(USER_BLOB) $(HEAP_BLOB)
 
 .PHONY: all clean check
 
 # 默认目标带上 PE 测试映像：CI（干净克隆、无 build/）也能直接 `make && make check` 通过
-all: $(BUILD)/fhos.img $(BUILD)/EXEC.EXE
+all: $(BUILD)/fhos.img $(BUILD)/EXEC.EXE $(BUILD)/BIG.EXE
 
 # ---------- MBR ----------
 $(BUILD)/mbr.bin: boot/mbr.S | $(BUILD)
@@ -106,6 +109,16 @@ $(USER_BIN): $(USER_SRC) | $(BUILD)
 	      -Ttext 0x8000000000 -e _start --oformat binary \
 	      -o $@ $(BUILD)/user_prog.o
 	@echo "[ok] user_prog.bin $$(stat -c%s $@) bytes"
+
+$(HEAP_BIN): $(USER_SRC_HEAP)
+	$(CC) -c $(CFLAGS64) -o $(BUILD)/heap_prog.o $<
+	$(LD) -m elf_x86_64 -nostdlib -Ttext 0x8000000000 -e _start \
+	      -o $(BUILD)/heap_prog.elf $(BUILD)/heap_prog.o
+	$(OBJCOPY) -O binary $(BUILD)/heap_prog.elf $@
+	@echo "[ok] heap_prog.bin $$(stat -c%s $@) bytes"
+
+$(HEAP_BLOB): $(HEAP_BIN)
+	cd $(BUILD) && $(LD) -m elf_x86_64 -r -b binary -o heap_prog_blob.o heap_prog.bin
 
 $(USER_BLOB): $(USER_BIN)
 	cd $(BUILD) && $(LD) -m elf_x86_64 -r -b binary -o user_prog_blob.o user_prog.bin
@@ -162,3 +175,6 @@ check: $(BUILD)/fhos.img
 
 clean:
 	rm -rf $(BUILD)
+# 6MB 映像的同一份代码：验证"映像可以超过 2MB"（Stage1.8.2）
+$(BUILD)/BIG.EXE: $(BUILD)/pe_prog.bin
+	python3 tools/mkpe.py --in $< --out $@ --image-mb 6
