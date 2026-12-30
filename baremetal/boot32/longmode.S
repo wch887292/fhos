@@ -12,10 +12,18 @@ longmode_launch:
     movl    %esp, %ebp
     movl    8(%ebp), %ecx            /* PML4 物理地址 */
 
-    /* CR4.PAE = 1 */
+    /* CR4：PAE(5) + OSFXSR(9) + OSXMMEXCPT(10)
+     * SSE 指令（movq %rax,%xmm 之类）在 OSFXSR=0 时会直接 #UD，
+     * 而 mingw 编译的浮点代码一定会用 SSE2 —— 必须在进 64 位前打开。 */
     movl    %cr4, %eax
-    orl     $(1 << 5), %eax
+    orl     $((1 << 5) | (1 << 9) | (1 << 10)), %eax
     movl    %eax, %cr4
+
+    /* CR0：EM=0、TS=0、MP=1（否则 SSE 指令同样 #UD / #NM） */
+    movl    %cr0, %eax
+    andl    $(~( (1 << 2) | (1 << 3) )), %eax
+    orl     $(1 << 1), %eax
+    movl    %eax, %cr0
 
     /* CR3 = PML4 */
     movl    %ecx, %cr3

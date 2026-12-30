@@ -10,6 +10,7 @@
 #include "proc.h"
 #include "thread.h"
 #include "usermode.h"
+#include "vfs.h"
 
 extern void syscall_entry(void);
 
@@ -214,6 +215,104 @@ static u64 nt_fc_putch(u64 a, u64 b, u64 c, u64 d, u64 e)
     return 1;
 }
 
+/* ---------- Stage1.8.6：fhcrt 的文件 I/O 后端 ----------------------------
+ * 用户传进来的文件名、缓冲区都在用户地址空间，内核必须先过一遍
+ * w_copy（按用户页表翻译成物理地址），不能直接解引用。
+ * ---------------------------------------------------------------------- */
+
+static int sc_read_str(u64 *pml4, u64 va, char *out, u32 max)
+{
+    u32 i;
+    if (!va) return -1;
+    for (i = 0; i + 1 < max; i++) {
+        char c;
+        if (win32_uread(pml4, va + i, &c, 1) != 0) return -1;
+        out[i] = c;
+        if (!c) return 0;
+    }
+    out[max - 1] = 0;
+    return 0;
+}
+
+static u64 nt_file_open(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    struct process *p = proc_current();
+    char name[VFS_NAME_MAX + 4];
+    int fd;
+
+    (void)c; (void)d; (void)e;
+    if (!p || !a) return (u64)-1;
+    if (sc_read_str(p->pml4, a, name, sizeof(name)) != 0) return (u64)-1;
+
+    klog("file: open '%s' mode=%u", name, (u32)b);
+    fd = vfs_open(name, (u32)(b ? VFS_WRITE : VFS_READ));
+    return (fd < 0) ? (u64)-1 : (u64)fd;
+}
+
+static u64 nt_file_close(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)b; (void)c; (void)d; (void)e;
+    return (vfs_close((int)a) == 0) ? 0 : (u64)-1;
+}
+
+static u64 nt_file_read(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    struct process *p = proc_current();
+    u8 tmp[2048];
+    u32 total = 0, want = (u32)c;
+
+    (void)d; (void)e;
+    if (!p || !b) return (u64)-1;
+
+    while (total < want) {
+        u32 n = want - total;
+        int r;
+        if (n > sizeof(tmp)) n = sizeof(tmp);
+        r = vfs_read((int)a, tmp, n);
+        if (r <= 0) break;
+        if (win32_uwrite(p->pml4, b + total, tmp, (u32)r) != 0) return (u64)-1;
+        total += (u32)r;
+        if ((u32)r < n) break;
+    }
+    return (u64)total;
+}
+
+static u64 nt_file_seek(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)c; (void)d; (void)e;
+    if (vfs_seek((int)a, b) != 0) return (u64)-1;
+    return b;
+}
+
+/* 整文件覆盖写：FAT32 写路径每次新建/覆盖整个文件，没有随机写，
+ * 所以约定"用户态攒够整份内容再一次性落盘"。 */
+static u64 nt_file_writeout(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    struct process *p = proc_current();
+    char name[VFS_NAME_MAX + 4];
+    u32 len = (u32)c;
+    u8 *tmp;
+    int rc;
+
+    (void)d; (void)e;
+    if (!p || !a || !b) return (u64)-1;
+    if (len == 0) return 0;
+    if (len > PAGE_2M - 4096) return (u64)-2;          /* 单文件上限 */
+
+    if (sc_read_str(p->pml4, a, name, sizeof(name)) != 0) return (u64)-1;
+
+    tmp = (u8 *)pmm_alloc_2m();
+    if (!tmp) return (u64)-3;
+    memset(tmp, 0, PAGE_2M);
+
+    if (win32_uread(p->pml4, b, tmp, len) != 0) { pmm_free_2m(tmp); return (u64)-1; }
+
+    rc = fat32_write_file(name, tmp, len);
+    pmm_free_2m(tmp);
+    klog("file: writeout '%s' %u bytes rc=%d", name, (u32)len, rc);
+    return (rc == 0) ? (u64)len : (u64)-4;
+}
+
 static u64 nt_fc_write(u64 a, u64 b, u64 c, u64 d, u64 e)
 {
     struct process *p = proc_current();
@@ -313,6 +412,11 @@ static sys_fn sys_table[] = {
     [SYS_FC_EXIT]          = nt_fc_exit,
     [SYS_FC_TICKS]         = nt_fc_ticks,
     [SYS_FC_PUTCH]         = nt_fc_putch,
+    [SYS_FILE_OPEN]        = nt_file_open,
+    [SYS_FILE_CLOSE]       = nt_file_close,
+    [SYS_FILE_READ]        = nt_file_read,
+    [SYS_FILE_SEEK]        = nt_file_seek,
+    [SYS_FILE_WRITEOUT]    = nt_file_writeout,
 };
 
 #define SYS_COUNT (sizeof(sys_table) / sizeof(sys_table[0]))

@@ -678,6 +678,44 @@ def check_stage17(base):
     check("S1.8.5 重定位同时覆盖用户空间与平铺缓冲两条路径",
           "pe_apply_relocs(pml4, NULL" in pe and "pe_apply_relocs(NULL, dst" in pe)
     check("S1.7 kmain 有 mp 与 pe 命令", '"mp"' in kmain and '"pe"' in kmain)
+    sc = src("kernel64/syscall.c")
+    sch = src("kernel64/syscall.h")
+    crt = src("user/fhcrt.c")
+    mkfh = src("tools/mkfhcrt.py")
+
+    # ---- Stage1.8.6：用户态文件 I/O + 浮点格式化 ----
+    check("S1.8.6 内核新增文件类系统调用号 45-49",
+          all(f"SYS_FILE_{n}" in sch for n in ("OPEN", "CLOSE", "READ", "SEEK", "WRITEOUT")))
+    check("S1.8.6 文件类系统调用全部挂进 sys_table",
+          all(f"[SYS_FILE_{n}]" in sc for n in ("OPEN", "CLOSE", "READ", "SEEK", "WRITEOUT")))
+    check("S1.8.6 打开文件时读用户态文件名（逐字节 uread）",
+          "sc_read_str" in sc and "win32_uread(pml4, va + i, &c, 1)" in sc)
+    check("S1.8.6 写文件走内存攒+一次性落盘（内核无随机写）",
+          "fat32_write_file(name, tmp, len)" in sc)
+    check("S1.8.6 单文件写上限受 2MB 页约束",
+          "len > PAGE_2M - 4096" in sc)
+    check("S1.8.6 fhcrt 提供 fopen/fclose/fread/fwrite/fseek/ftell",
+          all(f in crt for f in ("FFILE *fopen(", "int fclose(", "size_t_f fread(",
+                                 "size_t_f fwrite(", "int fseek(", "long ftell(")))
+    check("S1.8.6 fhcrt 标准流按 48 字节步长排布（对齐 __acrt_iob_func）",
+          "static u8 g_std[3][48]" in crt and "(p - b) % 48u) == 0" in crt)
+    check("S1.8.6 浮点格式化 %f/%e/%g 自实现（不依赖 libm）",
+          all(f in crt for f in ("fc_fmt_f", "fc_fmt_e", "fc_fmt_g", "fc_fmt_double")))
+    check("S1.8.6 负零与符号位单独判断（v < 0 判不出 -0.0）",
+          "fh_signbit" in crt)
+    check("S1.8.6 int 参数按 32 位读再符号扩展（x64 高半不保证）",
+          "(i64)(i32)__builtin_va_arg(ap, i32)" in crt)
+    check("S1.8.6 文件流符号进了 mkfhcrt 白名单",
+          all(f'"{n}"' in mkfh for n in ("fopen", "fclose", "fread", "fseek",
+                                        "ftell", "fgets", "fputs", "puts",
+                                        "putchar", "feof", "ferror", "fflush")))
+    bw = src("boot32/longmode.S")
+    check("S1.8.6 进 64 位前开 CR4.OSFXSR/OSXMMEXCPT 与 CR0.MP（SSE 才可用）",
+          "(1 << 9)" in bw and "(1 << 10)" in bw and "(1 << 1)" in bw)
+    pg64 = src("kernel64/paging64.c")
+    check("S1.8.6 paging_user_phys 返回含页内偏移的完整物理地址（大页 21 位）",
+          "virt & 0x1FFFFFULL" in pg64)
+
     check("S1.7 banner 标 Stage1.7+（含 1.8.x 迭代）",
           "Stage1.7" in kmain or "Stage1.8" in kmain)
 

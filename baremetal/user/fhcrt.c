@@ -32,6 +32,15 @@ typedef unsigned long long size_t_f;
 #define SYS_FC_TICKS 43u        /* () -> ms */
 #define SYS_FC_PUTCH 44u        /* (ch) 单字符输出，按值传 */
 
+/* ---- 文件 I/O（Stage1.8.6） ----
+ * 内核侧只有"打开/读/定位/整文件落盘"，没有随机写，所以写流是内存攒完再落盘。 */
+#define SYS_FILE_OPEN     45u   /* (name, mode)      -> fd，失败 -1 */
+#define SYS_FILE_CLOSE    46u   /* (fd)              -> 0 / -1 */
+#define SYS_FILE_READ     47u   /* (fd, buf, len)    -> 实读字节数 / -1 */
+#define SYS_FILE_SEEK     48u   /* (fd, off, whence) -> 新位置 / -1 */
+#define SYS_FILE_WRITEOUT 49u   /* (name, buf, len)  -> 写入字节数 / -1 */
+
+#ifndef FHCRT_HOST_TEST
 static inline u64 fc_sys(u64 nr, u64 a, u64 b, u64 c)
 {
     u64 ret;
@@ -41,6 +50,13 @@ static inline u64 fc_sys(u64 nr, u64 a, u64 b, u64 c)
                       : "memory", "rcx", "r11");
     return ret;
 }
+#else
+static inline u64 fc_sys(u64 nr, u64 a, u64 b, u64 c)
+{
+    (void)nr; (void)a; (void)b; (void)c;
+    return 0;
+}
+#endif
 
 /* ---- 小工具（自己实现，避免 -fno-builtin 下找不到符号） ---- */
 static size_t_f s_len(const char *s)
@@ -61,17 +77,33 @@ static int s_cmp_n(const char *a, const char *b, size_t_f n)
     return 0;
 }
 
+static void m_copy(void *d, const void *s, size_t_f n)
+{
+    u8 *dp = (u8 *)d;
+    const u8 *sp = (const u8 *)s;
+    while (n--) *dp++ = *sp++;
+}
+
 static void m_set(void *d, int c, size_t_f n)
 {
     u8 *p = (u8 *)d;
     while (n--) *p++ = (u8)c;
 }
 
-/* ---- 输出 ---- */
+/* ---- 输出 ----
+ * 宿主测试（-DFHCRT_HOST_TEST）时改成写到内存/标准输出，便于和 snprintf 对照。
+ * 这样格式化这套纯计算逻辑可以在 Linux 上被真实回归，而不是只在实机靠眼睛看。 */
+#ifndef FHCRT_HOST_TEST
 static void fc_puts(const char *s, size_t_f n)
 {
     if (n) fc_sys(SYS_FC_WRITE, (u64)s, (u64)n, 0);
 }
+#else
+static char *g_host_out;
+static size_t_f g_host_len;
+static void fh_host_emit(const char *s, size_t_f n);
+static void fc_puts(const char *s, size_t_f n) { fh_host_emit(s, n); }
+#endif
 
 /* ---- 堆：向内核要 brk，自己做 bump + 单链表 free ---- */
 #define FHCRT_HEAP_CHUNK (64u * 1024u)
@@ -157,7 +189,203 @@ static char *fmt_uint(char *p, u64 v, u32 base, int upper, int width, int zero, 
     return p;
 }
 
+
+/* ============================================================
+ * 浮点格式化（Stage1.8.6）
+ * 不依赖 libm / libgcc：整数部分用 u64，小数位逐位乘 10 取整，
+ * 舍入靠"多取一位看是否 >=5"；超过 u64 范围的退回科学计数法。
+ * 精度上限 17 位（能表示的十进制有效位上限）。
+ * ============================================================ */
+static int fh_isnan(double v) { return v != v; }
+/* 取符号位：-0.0 也要打负号，靠 v < 0 是判断不出来的 */
+static int fh_signbit(double v)
+{
+    u64 bits = 0;
+    m_copy(&bits, &v, 8);
+    return (int)(bits >> 63);
+}
+static int fh_isinf(double v) { return !fh_isnan(v) && (v > 1.0e308 || v < -1.0e308); }
+
+/* |v| 规约到 [1,10)，返回十进制指数 */
+static int d_norm(double *v)
+{
+    int e = 0;
+    double m = *v;
+    if (m == 0.0) return 0;
+    while (m >= 10.0) { m /= 10.0; e++; }
+    while (m < 1.0)   { m *= 10.0; e--; }
+    *v = m;
+    return e;
+}
+
+static char *put_u64(char *p, u64 v)
+{
+    char t[24];
+    int  n = 0;
+    do { t[n++] = (char)('0' + (int)(v % 10u)); v /= 10u; } while (v);
+    while (n) *p++ = t[--n];
+    return p;
+}
+
+/* 生成小数位到 dig[0..prec]，多算一位用于舍入；carry=1 表示需给整数位进位 */
+static void d_gen(char *dig, double a, int prec, u64 *ip_out, int *carry)
+{
+    double frac = a - (double)(u64)a;
+    u64 iv = (u64)a;
+    int i;
+
+    if (prec < 0) prec = 6;
+    if (prec > 17) prec = 17;
+
+    for (i = 0; i <= prec; i++) {
+        int d;
+        frac *= 10.0;
+        d = (int)frac;
+        if (d < 0) d = 0;
+        if (d > 9) d = 9;
+        dig[i] = (char)('0' + d);
+        frac -= (double)d;
+    }
+    *carry = 0;
+    if (dig[prec] >= '5') {
+        int k = prec - 1;
+        while (k >= 0) {
+            if (dig[k] < '9') { dig[k]++; break; }
+            dig[k] = '0';
+            k--;
+        }
+        if (k < 0) *carry = 1;
+    }
+    *ip_out = iv;
+}
+
+/* 去掉尾随 0（以及孤立的小数点），原地压缩，返回新长度 */
+static int trim_zeros(char *s, int n)
+{
+    int expo = n, dot = -1, i;
+    for (i = 0; i < n; i++) if (s[i] == 'e' || s[i] == 'E') { expo = i; break; }
+    for (i = 0; i < expo; i++) if (s[i] == '.') dot = i;
+    if (dot >= 0) {
+        int j = expo - 1;
+        while (j > dot && s[j] == '0') j--;
+        if (j == dot) j--;
+        {
+            int del = expo - (j + 1), k;
+            if (del > 0) {
+                for (k = j + 1; k + del < n; k++) s[k] = s[k + del];
+                n -= del;
+                /* 小数点被删掉后可能留下 "1." */
+            }
+        }
+    }
+    return n;
+}
+
+static int fc_fmt_f(char *out, double v, int prec);
+static int fc_fmt_e(char *out, double v, int prec, int upper);
+
+static int fc_fmt_f(char *out, double v, int prec)
+{
+    char *p = out;
+    double a = v;
+    u64 ip = 0;
+    char dig[20];
+    int carry, i;
+
+    if (fh_isnan(v)) { *p++ = 'n'; *p++ = 'a'; *p++ = 'n'; return (int)(p - out); }
+    if (fh_isinf(v)) {
+        if (fh_signbit(v)) *p++ = '-';
+        *p++ = 'i'; *p++ = 'n'; *p++ = 'f';
+        return (int)(p - out);
+    }
+    if (fh_signbit(v)) { *p++ = '-'; a = -a; }
+
+    if (a >= 1.0e19) return fc_fmt_e(out, v, prec, 0);
+
+    d_gen(dig, a, prec, &ip, &carry);
+    ip += (u64)carry;
+    p = put_u64(p, ip);
+    if (prec > 0) {
+        *p++ = '.';
+        for (i = 0; i < prec; i++) *p++ = dig[i];
+    }
+    return (int)(p - out);
+}
+
+static int fc_fmt_e(char *out, double v, int prec, int upper)
+{
+    char *p = out;
+    double a = v, m;
+    u64 iv, dummy;
+    char dig[20];
+    int e = 0, carry, i;
+
+    if (fh_isnan(v)) { *p++ = 'n'; *p++ = 'a'; *p++ = 'n'; return (int)(p - out); }
+    if (fh_isinf(v)) {
+        if (fh_signbit(v)) *p++ = '-';
+        *p++ = 'i'; *p++ = 'n'; *p++ = 'f';
+        return (int)(p - out);
+    }
+    if (fh_signbit(v)) { *p++ = '-'; a = -a; }
+
+    if (a != 0.0) { m = a; e = d_norm(&m); } else { m = 0.0; e = 0; }
+
+    d_gen(dig, m, prec, &dummy, &carry);
+    iv = dummy + (u64)carry;
+    if (iv >= 10u) { iv = 1u; e++; }
+
+    p = put_u64(p, iv);
+    if (prec > 0) {
+        *p++ = '.';
+        for (i = 0; i < prec; i++) *p++ = dig[i];
+    }
+    *p++ = (char)(upper ? 'E' : 'e');
+    if (e < 0) { *p++ = '-'; e = -e; } else { *p++ = '+'; }
+    if (e < 10) *p++ = '0';
+    p = put_u64(p, (u64)e);
+    return (int)(p - out);
+}
+
+static int fc_fmt_g(char *out, double v, int prec, int upper)
+{
+    double a = v < 0 ? -v : v, m = a;
+    int e, n;
+
+    if (prec <= 0) prec = 6;
+    if (fh_isnan(v) || fh_isinf(v)) return fc_fmt_f(out, v, prec);
+    e = (a == 0.0) ? 0 : d_norm(&m);
+
+    if (e < -4 || e >= prec) {
+        int p = prec - 1;
+        if (p < 0) p = 0;
+        n = fc_fmt_e(out, v, p, upper);
+    } else {
+        int p = prec - 1 - e;
+        if (p < 0) p = 0;
+        n = fc_fmt_f(out, v, p);
+    }
+    return trim_zeros(out, n);
+}
+
+/* 统一入口：conv 是 'f'/'F'/'e'/'E'/'g'/'G' */
+static int fc_fmt_double(char *out, double v, int prec, char conv)
+{
+    if (prec < 0) prec = 6;
+    if (prec > 17) prec = 17;
+    switch (conv) {
+    case 'f': case 'F': return fc_fmt_f(out, v, prec);
+    case 'e':          return fc_fmt_e(out, v, prec, 0);
+    case 'E':          return fc_fmt_e(out, v, prec, 1);
+    case 'g':          return fc_fmt_g(out, v, prec, 0);
+    case 'G':          return fc_fmt_g(out, v, prec, 1);
+    default:           return fc_fmt_f(out, v, prec);
+    }
+}
+
 /* 把格式化结果直接写出去（分段 flush，不占用大缓冲） */
+/* 输出出口：终端流直写控制台，文件流追加到缓冲（定义见下方 stdio 段） */
+static void fc_emit(const char *s, size_t_f n);
+
 static int fc_vformat(const char *fmt, va_list_t ap)
 {
     char buf[512];
@@ -165,7 +393,7 @@ static int fc_vformat(const char *fmt, va_list_t ap)
     int  total = 0;
 
 #define FLUSH() do { \
-        if (p > buf) { fc_puts(buf, (size_t_f)(p - buf)); total += (int)(p - buf); p = buf; } \
+        if (p > buf) { fc_emit(buf, (size_t_f)(p - buf)); total += (int)(p - buf); p = buf; } \
     } while (0)
 
     while (*fmt) {
@@ -175,18 +403,30 @@ static int fc_vformat(const char *fmt, va_list_t ap)
         fmt++;
 
         {
-            int  left = 0, zero = 0, width = 0;
+            int  left = 0, zero = 0, width = 0, prec = -1;
+            int  plus = 0, wide = 0;
             char c;
 
             for (;;) {
                 if (*fmt == '-') { left = 1; fmt++; continue; }
                 if (*fmt == '0') { zero = 1; fmt++; continue; }
+                if (*fmt == '+') { plus = 1; fmt++; continue; }
+                if (*fmt == ' ') { plus = 2; fmt++; continue; }
                 break;
             }
             while (*fmt >= '0' && *fmt <= '9') { width = width * 10 + (*fmt - '0'); fmt++; }
+            if (*fmt == '.') {
+                fmt++;
+                prec = 0;
+                while (*fmt >= '0' && *fmt <= '9') { prec = prec * 10 + (*fmt - '0'); fmt++; }
+            }
             /* 跳过长度修饰与 64 位修饰 */
             while (*fmt == 'l' || *fmt == 'h' || *fmt == 'z' || *fmt == 'I' ||
-                   *fmt == '6' || *fmt == '4' || *fmt == '3' || *fmt == '2') fmt++;
+                   *fmt == '6' || *fmt == '4' || *fmt == '3' || *fmt == '2') {
+                if (*fmt == 'l' || *fmt == 'I' || *fmt == 'z') wide = 1;
+                if (*fmt == 'h' || *fmt == '4' || *fmt == '2') wide = 0;
+                fmt++;
+            }
 
             c = *fmt;
             if (!c) break;
@@ -194,19 +434,43 @@ static int fc_vformat(const char *fmt, va_list_t ap)
 
             switch (c) {
             case 'd': case 'i': {
-                i64 v = __builtin_va_arg(ap, i64);
-                if (v < 0) { *p++ = '-'; v = -v; }
-                p = fmt_uint(p, (u64)v, 10, 0, width, zero, left);
+                /* Windows x64 上传 int 时高 32 位不保证是符号扩展，必须按位宽读 */
+                i64 v = wide ? __builtin_va_arg(ap, i64)
+                             : (i64)(i32)__builtin_va_arg(ap, i32);
+                int neg  = v < 0;
+                u64 uv   = neg ? (u64)(-v) : (u64)v;
+                char sg  = neg ? '-' : (plus == 1 ? '+' : (plus == 2 ? ' ' : 0));
+                int  nd  = 1, tot, k;
+                u64  t   = uv;
+                while (t >= 10u) { t /= 10u; nd++; }
+                tot = nd + (sg ? 1 : 0);
+
+                if (left) {
+                    if (sg) *p++ = sg;
+                    p = fmt_uint(p, uv, 10, 0, 0, 0, 1);
+                    for (k = width - tot; k > 0; k--) *p++ = ' ';
+                } else {
+                    if (!zero) for (k = width - tot; k > 0; k--) *p++ = ' ';
+                    if (sg) *p++ = sg;
+                    if (zero)  for (k = width - tot; k > 0; k--) *p++ = '0';
+                    p = fmt_uint(p, uv, 10, 0, 0, 0, 1);
+                }
                 break;
             }
             case 'u':
-                p = fmt_uint(p, __builtin_va_arg(ap, u64), 10, 0, width, zero, left);
+                p = fmt_uint(p, wide ? __builtin_va_arg(ap, u64)
+                                     : (u64)(u32)__builtin_va_arg(ap, u32),
+                             10, 0, width, zero, left);
                 break;
             case 'x':
-                p = fmt_uint(p, __builtin_va_arg(ap, u64), 16, 0, width, zero, left);
+                p = fmt_uint(p, wide ? __builtin_va_arg(ap, u64)
+                                     : (u64)(u32)__builtin_va_arg(ap, u32),
+                             16, 0, width, zero, left);
                 break;
             case 'X':
-                p = fmt_uint(p, __builtin_va_arg(ap, u64), 16, 1, width, zero, left);
+                p = fmt_uint(p, wide ? __builtin_va_arg(ap, u64)
+                                     : (u64)(u32)__builtin_va_arg(ap, u32),
+                             16, 1, width, zero, left);
                 break;
             case 'p':
                 *p++ = '0'; *p++ = 'x';
@@ -220,11 +484,21 @@ static int fc_vformat(const char *fmt, va_list_t ap)
                 size_t_f n;
                 if (!s) s = "(null)";
                 n = s_len(s);
+                if (prec >= 0 && (size_t_f)prec < n) n = (size_t_f)prec;   /* %.Ns 截断 */
                 if (width > (int)n && !left) { int k = width - (int)n; while (k-- > 0) *p++ = ' '; }
-                while (n--) *p++ = *s++;
-                if (width > 0 && left) { /* 左对齐补空格 */
-                    int used = (int)s_len(s); (void)used;
-                }
+                { size_t_f m = n; const char *q = s;
+                  while (m--) *p++ = *q++; }
+                if (width > (int)n && left) { int k = width - (int)n; while (k-- > 0) *p++ = ' '; }
+                break;
+            }
+            case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': {
+                double dv = __builtin_va_arg(ap, double);
+                char nb[64];
+                int  nn = fc_fmt_double(nb, dv, prec, c);
+                int  k;
+                if (width > nn && !left) for (k = width - nn; k > 0; k--) *p++ = ' ';
+                for (k = 0; k < nn; k++) *p++ = nb[k];
+                if (width > nn && left) for (k = width - nn; k > 0; k--) *p++ = ' ';
                 break;
             }
             case '%':
@@ -245,62 +519,261 @@ static int fc_vformat(const char *fmt, va_list_t ap)
  * 对外符号（全部按 Windows x64 调用约定 —— mingw 默认）
  * ============================================================ */
 
-/* ---- msvcrt: stdio ---- */
-typedef struct { u8 raw[48]; } FH_FILE;
+/* 宿主对照测试只需要格式化器；stdio 段与 glibc 同名符号冲突，故整体排除 */
+#ifndef FHCRT_HOST_TEST
+/* ---- msvcrt: stdio（Stage1.8.6：真文件流） ----
+ * 前 48 字节保持 msvcrt 的 FILE 布局：__iob_func 必须把这块交给 mingw 生成的
+ * printf，它只认 _flag(+24) 和 _file(+28) 两个字段。后面是本库自己的字段。
+ *
+ * 写流（fopen 的 "w"/"a"）先在内存里攒，fclose 时一次性交给内核落盘 ——
+ * 因为 FAT32 写路径是"整文件覆盖"，没有随机写，这个语义必须诚实暴露。
+ */
+typedef struct {
+    u8   raw[48];
+    int  fd;        /* 读流：内核 fd；std 流：0/1/2；写流：-1（不占 fd） */
+    int  wmode;
+    u32  pos;
+    u32  cap;
+    u8  *buf;
+    int  eof;
+    int  err;
+    char name[32];
+} FFILE;
 
-static FH_FILE g_iob[3];
+/* 关键：__acrt_iob_func 在 mingw 内部按 48 字节步长算 stdout/stdin/stderr
+ * （lea (%rcx,%rcx,2) / shl $4 = 48*i）。所以这三个"标准流"必须是一块
+ * 严格 3×48 的裸区，不能是 FFILE 数组（FFILE 比 48 大，步长一错就全错）。 */
+static u8 g_std[3][48];
 
-/* 让 mingw 的 __mingw_vfprintf 认为这是"可写 + 无缓冲"的流：
- *   _flag = _IOWRT(0x02) | _IONBF(0x04)，_file = 1
- * 真正的输出由下面的 fwrite/fputc 直接打到控制台，不看这个结构。 */
+/* 格式化目标：非空且是写流时，格式化的输出追加到它的缓冲，而不是控制台 */
+static FFILE *g_fmt_target;
+
+static char *fc_strncpy2(char *d, const char *s, size_t_f n)
+{
+    size_t_f i = 0;
+    if (n == 0) return d;
+    while (s && s[i] && i + 1 < n) { d[i] = s[i]; i++; }
+    d[i] = 0;
+    return d;
+}
+
+static int fc_is_std(FFILE *f)
+{
+    u64 p = (u64)f, b = (u64)g_std;
+    if (p < b || p > b + 3u * 48u) return 0;
+    return ((p - b) % 48u) == 0;
+}
+
+static void fc_fwrite_raw(FFILE *f, const void *p, u32 n)
+{
+    const u8 *src = (const u8 *)p;
+    if (!f || !f->buf) return;
+    while (n) {
+        u32 room;
+        if (f->pos >= f->cap) { f->err = 1; return; }        /* 超过缓冲上限 */
+        room = f->cap - f->pos;
+        if (room > n) room = n;
+        m_copy(f->buf + f->pos, src, room);
+        f->pos += room;
+        src    += room;
+        n      -= room;
+    }
+}
+
+static void fc_emit(const char *s, size_t_f n)
+{
+    if (n && g_fmt_target && g_fmt_target->wmode) {
+        fc_fwrite_raw(g_fmt_target, s, (u32)n);
+        return;
+    }
+    fc_puts(s, n);
+}
+
 void *__iob_func(void)
 {
     static int inited = 0;
     if (!inited) {
         int i;
         for (i = 0; i < 3; i++) {
-            *(int *)(g_iob[i].raw + 24) = 0x06;   /* _flag */
-            *(int *)(g_iob[i].raw + 28) = 0;      /* _file（stdin=0/stdout=1/stderr=2 下面覆盖） */
+            m_set(g_std[i], 0, 48);
+            *(int *)(g_std[i] + 24) = 0x06;   /* _flag = _IOWRT | _IONBF */
+            *(int *)(g_std[i] + 28) = i;      /* _file = 0/1/2 */
         }
-        *(int *)(g_iob[0].raw + 28) = 0;
-        *(int *)(g_iob[1].raw + 28) = 1;
-        *(int *)(g_iob[2].raw + 28) = 2;
         inited = 1;
     }
-    return (void *)g_iob;
+    return (void *)g_std;
 }
 
-int vfprintf(FH_FILE *f, const char *fmt, va_list_t ap)
+int vfprintf(FFILE *f, const char *fmt, va_list_t ap)
 {
-    (void)f;
-    return fc_vformat(fmt, ap);
+    int r;
+    FFILE *save = g_fmt_target;
+    if (f && !fc_is_std(f)) g_fmt_target = f;
+    r = fc_vformat(fmt, ap);
+    g_fmt_target = save;
+    return r;
 }
 
-int fprintf(FH_FILE *f, const char *fmt, ...)
+int fprintf(FFILE *f, const char *fmt, ...)
 {
     va_list_t ap;
     int r;
-    (void)f;
     __builtin_va_start(ap, fmt);
-    r = fc_vformat(fmt, ap);
+    r = vfprintf(f, fmt, ap);
     __builtin_va_end(ap);
     return r;
 }
 
-size_t_f fwrite(const void *buf, size_t_f size, size_t_f cnt, FH_FILE *f)
+FFILE *fopen(const char *name, const char *mode)
 {
-    (void)f;
-    if (!buf) return 0;
-    fc_puts((const char *)buf, size * cnt);
+    FFILE *f;
+    int w;
+
+    if (!name || !mode) return 0;
+    w = (mode[0] == 'w' || mode[0] == 'a') ? 1 : 0;
+
+    f = (FFILE *)fc_malloc(sizeof(FFILE));
+    if (!f) return 0;
+    m_set(f, 0, sizeof(*f));
+    f->fd = -1;
+    fc_strncpy2(f->name, name, sizeof(f->name));
+
+    if (w) {
+        f->wmode = 1;
+        f->cap = 512u * 1024u;
+        f->buf = (u8 *)fc_malloc(f->cap);
+        if (!f->buf) { fc_free(f); return 0; }
+        return f;
+    }
+
+    f->fd = (int)fc_sys(SYS_FILE_OPEN, (u64)name, 0, 0);
+    if (f->fd < 0) { fc_free(f); return 0; }
+    return f;
+}
+
+int fclose(FFILE *f)
+{
+    int err = 0;
+    if (!f) return -1;
+    if (fc_is_std(f)) return 0;
+
+    if (f->wmode) {
+        if (f->pos) {
+            u64 r = fc_sys(SYS_FILE_WRITEOUT, (u64)f->name, (u64)f->buf, (u64)f->pos);
+            if (r != (u64)f->pos) err = 1;
+        }
+        if (f->buf) fc_free(f->buf);
+    } else if (f->fd >= 0) {
+        fc_sys(SYS_FILE_CLOSE, (u64)f->fd, 0, 0);
+    }
+    fc_free(f);
+    return err ? -1 : 0;
+}
+
+size_t_f fread(void *buf, size_t_f size, size_t_f cnt, FFILE *f)
+{
+    u32 want = (u32)(size * cnt);
+    u64 n;
+
+    if (!f || !buf || !want) return 0;
+    if (fc_is_std(f) || f->wmode || f->fd < 0) { f->eof = 1; return 0; }
+
+    n = fc_sys(SYS_FILE_READ, (u64)f->fd, (u64)buf, (u64)want);
+    if (n == (u64)-1) { f->err = 1; return 0; }
+    f->pos += (u32)n;
+    if ((u32)n < want) f->eof = 1;
+    return size ? (size_t_f)(n / size) : 0;
+}
+
+size_t_f fwrite(const void *buf, size_t_f size, size_t_f cnt, FFILE *f)
+{
+    u32 n = (u32)(size * cnt);
+    if (!buf || !n) return 0;
+    if (!f || fc_is_std(f)) { fc_puts((const char *)buf, n); return cnt; }
+    if (!f->wmode) return 0;                 /* 往读流写：不支持 */
+    fc_fwrite_raw(f, buf, n);
     return cnt;
 }
 
-int fputc(int c, FH_FILE *f)
+int fputc(int c, FFILE *f)
 {
-    (void)f;
-    fc_sys(SYS_FC_PUTCH, (u64)(u8)c, 0, 0);
-    return (u8)c;
+    u8 ch = (u8)c;
+    if (!f || fc_is_std(f)) { fc_sys(SYS_FC_PUTCH, (u64)ch, 0, 0); return (int)ch; }
+    if (!f->wmode) return -1;
+    fc_fwrite_raw(f, &ch, 1);
+    return (int)ch;
 }
+
+int putchar(int c) { return fputc(c, (FFILE *)g_std[1]); }
+
+int puts(const char *s)
+{
+    if (!s) return -1;
+    fc_puts(s, s_len(s));
+    fc_puts("\n", 1);
+    return 0;
+}
+
+int fputs(const char *s, FFILE *f)
+{
+    if (!s) return -1;
+    fwrite(s, 1, s_len(s), f);
+    return 0;
+}
+
+/* whence: 0=SET 1=CUR 2=END；写流只支持回到开头 */
+int fseek(FFILE *f, long off, int whence)
+{
+    if (!f) return -1;
+    if (fc_is_std(f)) return -1;
+    if (f->wmode) {
+        if (whence == 0 && off == 0) { f->pos = 0; return 0; }
+        return -1;
+    }
+    {
+        u64 r = fc_sys(SYS_FILE_SEEK, (u64)f->fd, (u64)(i64)off, (u64)whence);
+        if (r == (u64)-1) return -1;
+        f->pos = (u32)r;
+        f->eof = 0;
+    }
+    return 0;
+}
+
+/* Windows x64 下 long 是 32 位，ftell 返回长整型 */
+long ftell(FFILE *f) { return f ? (long)f->pos : -1; }
+
+int feof(FFILE *f)   { return f ? f->eof : 1; }
+int ferror(FFILE *f) { return f ? f->err : 1; }
+void clearerr(FFILE *f) { if (f) { f->eof = 0; f->err = 0; } }
+int  fflush(FFILE *f) { (void)f; return 0; }
+void rewind(FFILE *f) { fseek(f, 0, 0); clearerr(f); }
+
+int fgetc(FFILE *f)
+{
+    u8 c;
+    if (fread(&c, 1, 1, f) != 1) return -1;
+    return (int)c;
+}
+
+char *fgets(char *s, int n, FFILE *f)
+{
+    int i = 0;
+    if (!s || n <= 0 || !f) return 0;
+    while (i + 1 < n) {
+        u8 ch;
+        if (fread(&ch, 1, 1, f) != 1) break;
+        s[i++] = (char)ch;
+        if (ch == '\n') break;
+    }
+    if (i == 0) return 0;
+    s[i] = 0;
+    return s;
+}
+
+int remove(const char *name) { (void)name; return -1; }   /* 删除文件尚未实现 */
+#else
+static void fc_emit(const char *s, size_t_f n) { fc_puts(s, n); }
+#endif /* !FHCRT_HOST_TEST */
 
 /* ---- msvcrt: 内存 ---- */
 void *malloc(size_t_f n)              { return fc_malloc(n); }

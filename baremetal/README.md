@@ -9,7 +9,7 @@
 构建产物 `build/fhos.img` 是裸磁盘镜像，`dd` 写入 U 盘即可在普通 PC 上从 BIOS 启动；同一份镜像也能在 QEMU(x86_64) 里跑。
 
 ```
-当前阶段（Stage1.8.5）：任意 ImageBase 装载——mingw 程序零参数直接编、直接跑
+当前阶段（Stage1.8.6）：用户态文件 I/O 跑通——fopen/fprintf/fgets 真写盘、真读回
 已具备：长模式内核 + 进程对象 + 调度 + SYSCALL/SYSRET 与 Nt* 路由 + PCI/AHCI(SATA DMA 读/写)
         + VFS/FAT32 读写（ls / cat / write 真读写真盘）+ 用户段/TSS + ring3 调用 + 每进程独立 PML4
         + 4 个 ring3 进程同队列轮转、切换时换 CR3 与 TSS.RSP0 + PE32+ 映像从 FAT32 装载后 ring3 执行
@@ -21,10 +21,12 @@
           标准 `#include <stdio.h>` + 普通 `main()` 的程序不写 `_start` 也能跑，printf 真出字
         + 任意 ImageBase 装载：解析 `.reloc`（DIR64/HIGHLOW）做基址搬迁，
           mingw 默认基址 0x140000000 的程序不用任何 `-Wl` 参数，直接编、直接丢进卷、直接跑
+        + 用户态文件 I/O：fopen/fclose/fread/fwrite/fseek/ftell/fgets/fputs 一族（写流内存攒、fclose 一次性落盘）
+        + 自实现浮点格式化 %f/%e/%g（不依赖 libm），进 64 位前开 CR4.OSFXSR 让 SSE 可用
         + 内核态 TCB 由调度器持有、命令等待循环每轮强制回内核页表并加看门狗（user→mp→heap→pe 连续跑不再卡死）
         + 2MB 块按 2MB 归还、内核栈整块（4 页）回收，消除分配记账错配
-        + GitHub Actions CI（每次 push 自动构建 + 214 项离线校验 + 产物 artifact）
-尚不包含：图形界面、SMP（后续阶段）；fhcrt 只覆盖整数/字符串格式化，无浮点、无文件 I/O
+        + GitHub Actions CI（每次 push 自动构建 + 232 项离线校验 + 产物 artifact）
+尚不包含：图形界面、SMP（后续阶段）；fhcrt 的写流单文件上限约 2MB，无目录遍历、无追加写
 ```
 
 ## 分层架构
@@ -268,12 +270,13 @@ python3 tools/fhrpc_client.py --port /tmp/fhos.in ping
 
 ## 下一步
 
-见 `docs/开发路线.md`。截至 Stage1.8.4：
+见 `docs/开发路线.md`。截至 Stage1.8.6：
 - 引导链、64 位长模式、进程/线程调度、每进程独立 PML4、AHCI 读写盘、FAT32 读写、
-  ring3 隔离、PE32+ 装载 + 导入回填、用户态 CRT（fhcrt）全部已在 QEMU 11.2.0 实测跑通。
+  ring3 隔离、PE32+ 装载 + 导入回填、任意 ImageBase 重定位、用户态 CRT（fhcrt）+
+  文件 I/O + 浮点格式化，全部已在 QEMU 11.2.0 实测跑通。
 - 下一步优先级：
-  1. fhcrt 补文件 I/O（`fopen/fread/fwrite`）与浮点格式化；
-  2. 覆盖更多 DLL 符号（user32/gdi32 起步），扩大能跑的 Windows 程序面；
+  1. 覆盖更多 DLL 符号（user32/gdi32 起步），扩大能跑的 Windows 程序面；
+  2. 目录遍历（`FindFirstFile`/`FindNextFile`）与追加写；
   3. 图形界面（Stage1.9）：framebuffer + 简单窗口。
 
 ## 常见问题：能不能直接装到电脑/U 盘上

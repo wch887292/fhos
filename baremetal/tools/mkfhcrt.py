@@ -22,6 +22,10 @@ EXPORT_NAMES = [
     "_onexit", "_unlock", "abort", "calloc", "exit", "fprintf", "fputc",
     "free", "fwrite", "localeconv", "malloc", "memcpy", "signal",
     "strerror", "strlen", "strncmp", "vfprintf", "wcslen",
+    # ---- 文件 I/O（Stage1.8.6）----
+    "fopen", "fclose", "fread", "fseek", "ftell", "fflush", "rewind",
+    "fgetc", "fgets", "fputs", "puts", "putchar", "feof", "ferror",
+    "clearerr", "remove",
     # ---- kernel32 ----
     "DeleteCriticalSection", "EnterCriticalSection", "GetLastError",
     "GetStartupInfoA", "InitializeCriticalSection", "IsDBCSLeadByteEx",

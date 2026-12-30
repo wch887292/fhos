@@ -81,8 +81,9 @@ static int w_copy(u64 *pml4, u64 va, void *buf, u32 len, int to_user)
 
         if (!pa) return -1;
         if (n > len) n = len;
-        if (to_user) memcpy((u8 *)(u64)pa + within, b, n);
-        else         memcpy(b, (u8 *)(u64)pa + within, n);
+        /* pa 已含页内偏移（大页也一样），不能再加 within */
+        if (to_user) memcpy((u8 *)(u64)pa, b, n);
+        else         memcpy(b, (u8 *)(u64)pa, n);
         b += n; va += n; len -= n;
     }
     return 0;

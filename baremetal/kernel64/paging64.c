@@ -425,15 +425,16 @@ u64 paging_user_phys(u64 *pml4, u64 virt)
     if (!pd || pd == (u64 *)1) return 0;
     e = pd[virt_pd_index(virt)];
     if (!(e & PG_P)) return 0;
-    /* 2MB 大页：只返回到页基址，页内偏移由调用方（w_copy 等）自己加。
-     * 这里必须和下面 4K 分支保持同一语义 —— 早先返回"基址+偏移"，
-     * 调用方再加一次偏移，读到了隔壁物理块，表现为读到一堆 0。 */
+    /* 统一语义：返回"页基址 + 页内偏移"的完整物理地址。
+     * 2MB 大页的页内偏移是 21 位，不能只加 12 位 —— 用户栈就落在大页高半部，
+     * 只加低 12 位会把数据写到 2MB 页开头（1.8.4 那次"内核读写用户栈全是 0"
+     * 的根因）。调用方不要再自己加偏移。 */
     if (e & PG_PS)
-        return e & ~0x1FFFFFULL;
+        return (e & ~0x1FFFFFULL) + (virt & 0x1FFFFFULL);
     pt = (u64 *)(e & ~0xFFFULL);
     e = pt[virt_pt_index(virt)];
     if (!(e & PG_P)) return 0;
-    return e & ~0xFFFULL;
+    return (e & ~0xFFFULL) + (virt & 0xFFFULL);
 }
 
 /* TLB 单页失效：映射改了这一页之后必须显式清，否则同一页反复缺页 */

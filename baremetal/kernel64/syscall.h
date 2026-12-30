@@ -30,7 +30,14 @@
 #define SYS_FC_BRK   41    /* rdi=need -> 新分配的堆块起点（已映射、已清零），0 = 失败 */
 #define SYS_FC_EXIT  42    /* rdi=code -> 线程退出，不返回 */
 #define SYS_FC_TICKS 43
-#define SYS_FC_PUTCH 44    /* -> 开机以来的毫秒数 */
+#define SYS_FC_PUTCH 44    /* rdi=字符（按值传，内核不读用户内存） */
+
+/* Stage1.8.6：fhcrt 的文件 I/O 后端（下一步是 Win32 的 CreateFileA 一族） */
+#define SYS_FILE_OPEN     45   /* rdi=用户态文件名, rsi=mode(0 读/1 写) -> fd, 失败 -1 */
+#define SYS_FILE_CLOSE    46   /* rdi=fd -> 0 / -1 */
+#define SYS_FILE_READ     47   /* rdi=fd, rsi=用户缓冲, rdx=len -> 实际读到的字节数 */
+#define SYS_FILE_SEEK     48   /* rdi=fd, rsi=绝对偏移 -> 新的偏移 / -1 */
+#define SYS_FILE_WRITEOUT 49   /* rdi=用户态文件名, rsi=用户缓冲, rdx=len -> 落盘字节数 */
 
 void syscall_init(void);
 

@@ -8,6 +8,8 @@ typedef unsigned int       u32;
 typedef unsigned long      u64;
 typedef signed int         s32;
 typedef signed long        s64;
+
+#define PAGE_2M   0x200000ULL   /* 2MB 页粒度（内核与用户态窗口共用） */
 typedef unsigned long      size_t;
 
 #define NULL ((void *)0)

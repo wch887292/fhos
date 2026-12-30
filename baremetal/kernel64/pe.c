@@ -165,7 +165,7 @@ static int pe_copy_into_image(u64 *pml4, u64 va_off, const u8 *src, u32 len)
 
         if (!pa) return -1;
         if (n > len) n = len;
-        memcpy((u8 *)(u64)pa + within, src, n);
+        memcpy((u8 *)(u64)pa, src, n);      /* pa 已含页内偏移 */
 
         src    += n;
         len    -= n;
@@ -185,7 +185,7 @@ static int pe_read_from_image(u64 *pml4, u64 va_off, u8 *dst, u32 len)
 
         if (!pa) return -1;
         if (n > len) n = len;
-        memcpy(dst, (const u8 *)(u64)pa + within, n);
+        memcpy(dst, (const u8 *)(u64)pa, n);
 
         dst    += n;
         len    -= n;
