@@ -4,6 +4,7 @@
 #include "ahci.h"
 #include "usermode.h"
 #include "umsched.h"
+#include "gfx.h"
 
 /* ============================================================
  * Fhzfhos kernel64 主流程
@@ -93,6 +94,7 @@ static void do_command(const char *cmd)
         console_puts("  ls    - list root directory of the mounted FAT32 volume\n");
         console_puts("  write <NAME> <TEXT> - create/overwrite a file, flushed to disk\n");
         console_puts("  cat <NAME> - dump a file from the mounted volume\n");
+        console_puts("  gfx   - switch to linear framebuffer and draw test screen\n");
     } else if (strcmp(cmd, "user") == 0) {
         int rc;
         console_puts("launching ring3 user program...\n");
@@ -181,6 +183,13 @@ static void do_command(const char *cmd)
         console_printf("CPU vendor: %s\n", vendor);
     } else if (strcmp(cmd, "clear") == 0) {
         console_clear();
+    } else if (strcmp(cmd, "gfx") == 0) {
+        int rc = gfx_init();
+        if (rc == 0) {
+            gfx_test_screen();
+        } else {
+            console_printf("gfx init failed: %d\n", rc);
+        }
     } else if (strcmp(cmd, "reboot") == 0) {
         console_puts("rebooting...\n");
         pit_sleep_ms(100);

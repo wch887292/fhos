@@ -899,6 +899,34 @@ def check_stage182(base):
     check("S1.8.2 PMM 保留到 _kernel64_end", "_kernel64_end + PAGE_SIZE - 1" in _src(base, "kernel64/pmm.c"))
 
 
+def check_stage188(base):
+    """Stage1.8.8：内核线性帧缓冲（Bochs VBE）+ 基础绘图/点阵字体"""
+    gfx = _src(base, "kernel64/gfx.c")
+    gfxh = _src(base, "kernel64/gfx.h")
+    pci = _src(base, "kernel64/pci.c")
+    km = _src(base, "kernel64/kmain64.c")
+    mk = _src(base, "Makefile")
+    font = _src(base, "kernel64/font8x16.h")
+
+    check("S1.8.8 gfx 头文件定义 1024x768", "GFX_W 1024" in gfxh and "GFX_H 768" in gfxh)
+    check("S1.8.8 PCI 显示控制器查找(class 0x03)", "int pci_find_vga" in pci and "klass == 0x03" in pci)
+    check("S1.8.8 使能 VGA 设备并取 BAR0", "pci_enable_device" in gfx and "pci_bar_mmio" in gfx)
+    check("S1.8.8 Bochs VBE 端口 0x1CE/0x1CF", "0x01CE" in gfx and "0x01CF" in gfx)
+    check("S1.8.8 VBE 设 32bpp 与 LFB 使能",
+          "VBE_INDEX_BPP" in gfx and "32" in gfx and "VBE_LFB_ENABLED" in gfx)
+    check("S1.8.8 帧缓冲走 MMIO 页映射", "paging_map_mmio(bar0" in gfx)
+    check("S1.8.8 像素按 pitch/4 索引并裁剪",
+          "g_pitch / 4" in gfx and "x >= g_width" in gfx)
+    check("S1.8.8 提供矩形/边框/文字图元",
+          all(s in gfx for s in ["gfx_fill_rect", "gfx_frame_rect", "gfx_text", "gfx_char"]))
+    check("S1.8.8 字体为 8x16 ASCII 32..126",
+          "FONT_WIDTH  8" in font and "FONT_HEIGHT 16" in font and "FONT_LAST   126" in font)
+    check("S1.8.8 字库由 mkfont.py 生成", "mkfont.py" in font)
+    check("S1.8.8 Makefile 编入 gfx.c", "kernel64/gfx.c" in mk)
+    check("S1.8.8 控制台 gfx 命令与帮助",
+          'strcmp(cmd, "gfx") == 0' in km and "gfx_test_screen()" in km)
+
+
 def main():
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     check_elf(os.path.join(base, "build/boot32.elf"), False,
@@ -921,6 +949,7 @@ def main():
         "_binary_user_prog_bin_start", "_binary_user_prog_bin_end",
         "paging_map_user", "paging_reload_cr3",
         "sched_set_enabled", "syscall_set_kernel_stack",
+        "pci_find_vga", "gfx_init", "gfx_fill_rect", "gfx_text",
     ], "kernel64")
     check_image(os.path.join(base, "build/fhos.img"))
     check_protocol()
@@ -932,10 +961,11 @@ def main():
     check_stage17(base)
     check_stage181(base)
     check_stage182(base)
+    check_stage188(base)
     check_hosttests(base)
 
     print("=" * 62)
-    print("Fhzfhos Stage1.8.2 验证（4KB 按需分页 + 32MB 映像 + 用户堆）")
+    print("Fhzfhos Stage1.8.8 验证（线性帧缓冲 + 绘图图元；含历史阶段回归）")
     print("=" * 62)
     passed = 0
     for name, ok, detail in results:

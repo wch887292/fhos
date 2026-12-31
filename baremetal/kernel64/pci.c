@@ -77,6 +77,37 @@ int pci_find_ahci(u8 *out_bus, u8 *out_dev, u8 *out_func)
     return -1;
 }
 
+int pci_find_vga(u8 *out_bus, u8 *out_dev, u8 *out_func)
+{
+    u32 bus, dev, func;
+
+    for (bus = 0; bus < 256; bus++) {
+        for (dev = 0; dev < 32; dev++) {
+            u32 id = pci_read32((u8)bus, (u8)dev, 0, 0x00);
+            if ((id & 0xFFFF) == 0xFFFF) continue;
+
+            for (func = 0; func < 8; func++) {
+                u32 cls = pci_read32((u8)bus, (u8)dev, (u8)func, 0x08);
+                u32 klass    = (cls >> 24) & 0xFF;
+                u32 subclass = (cls >> 16) & 0xFF;
+                (void)subclass;
+                /* 0x03 = 显示控制器（VGA/兼容、3D、其他显示） */
+                if (klass == 0x03) {
+                    *out_bus = (u8)bus;
+                    *out_dev = (u8)dev;
+                    *out_func = (u8)func;
+                    return 0;
+                }
+                if (func == 0) {
+                    u32 ht = pci_read32((u8)bus, (u8)dev, 0, 0x0C);
+                    if (((ht >> 16) & 0x80) == 0) break;
+                }
+            }
+        }
+    }
+    return -1;
+}
+
 u64 pci_bar_mmio(u8 bus, u8 dev, u8 func, u8 index)
 {
     u8 off = (u8)(0x10 + index * 4);
