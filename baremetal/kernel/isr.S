@@ -1,4 +1,4 @@
-/* FhOS 中断桩：32 个异常 + 16 个硬件 IRQ，统一进 interrupt_handler */
+/* Fhzfhos 中断桩：32 个异常 + 16 个硬件 IRQ，统一进 interrupt_handler */
 
 .code32
 

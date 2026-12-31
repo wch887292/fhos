@@ -1,5 +1,5 @@
 /* ============================================================
- * FhOS Stage2 - 实模式加载器 -> 保护模式跳板
+ * Fhzfhos Stage2 - 实模式加载器 -> 保护模式跳板
  * 磁盘布局（LBA，512B/扇区）：
  *   0          MBR
  *   1..31      Stage2 自身（31 扇区）
@@ -168,4 +168,4 @@ dap_count:      .word 64
 dap_off:        .word 0
 dap_seg:        .word 0
 dap_lba:        .long 0, 0
-errmsg:         .asciz "FhOS: load error"
+errmsg:         .asciz "Fhzfhos: load error"

@@ -85,7 +85,7 @@ int main(void)
     u32 star_hi, sysret_cs, sysret_ss, syscall_cs;
     struct gdt_entry *e;
 
-    out("FhOS gdt.c / TSS 宿主单元测试\n");
+    out("Fhzfhos gdt.c / TSS 宿主单元测试\n");
 
     report(sizeof(struct tss64) == 104, "TSS 结构体为 104 字节", sizeof(struct tss64), 104);
     report(sizeof(struct gdt_entry) == 8, "GDT 描述符 8 字节", sizeof(struct gdt_entry), 8);

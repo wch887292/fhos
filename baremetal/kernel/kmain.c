@@ -1,7 +1,7 @@
 #include "kernel.h"
 
 /* ============================================================
- * FhOS Stage0 内核主流程
+ * Fhzfhos Stage0 内核主流程
  * ============================================================ */
 
 #define CMD_LINE_MAX 128
@@ -29,7 +29,7 @@ static void print_banner(void)
 {
     console_set_color(0x0B, 0x00);
     console_puts("============================================================\n");
-    console_puts("   FhOS 0.0.1  (Stage0)   -   FhCode Hybrid OS Foundation\n");
+    console_puts("   Fhzfhos 0.0.1  (Stage0)   -   FhCode Hybrid OS Foundation\n");
     console_puts("   x86-32 Protected Mode | BIOS Boot | Independent Kernel\n");
     console_puts("============================================================\n");
     console_set_color(0x0F, 0x00);
@@ -75,7 +75,7 @@ static void handle_key(char c)
         cmd_line[cmd_len] = 0;
         do_command(cmd_line);
         cmd_len = 0;
-        console_puts("FhOS> ");
+        console_puts("Fhzfhos> ");
     } else if (c == '\b') {
         if (cmd_len > 0) {
             cmd_len--;
@@ -122,7 +122,7 @@ void kmain(u32 e820_addr)
     sti();
     klog("interrupts enabled - system running");
 
-    console_puts("\nFhOS> ");
+    console_puts("\nFhzfhos> ");
 
     for (;;) {
         fhrpc_poll();

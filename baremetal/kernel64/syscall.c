@@ -508,7 +508,7 @@ static u64 nt_w32_findclose(u64 a, u64 b, u64 c, u64 d, u64 e)
 }
 
 /* GetFileAttributesA：mingw 的 opendir/statt 先问"这个路径是不是目录"。
- * FhOS 只有根目录，所以 "" "." "\\" "/" 这类根路径必须先回 0x10，
+ * Fhzfhos 只有根目录，所以 "" "." "\\" "/" 这类根路径必须先回 0x10，
  * 否则 opendir 在真正调 FindFirstFile 之前就返回 NULL（1.8.7 实机首跑就撞在这）。 */
 static u64 nt_w32_getfileattr(u64 a, u64 b, u64 c, u64 d, u64 e)
 {

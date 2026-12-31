@@ -121,7 +121,7 @@ static void do_reboot(void)
     u8 ack[2] = { SUB_REBOOT, 0 };
     send_frame(CMD_ACK, ack, 2);
 
-    klog("FhOS: reboot requested by fhcode");
+    klog("Fhzfhos: reboot requested by fhcode");
     pit_sleep_ms(60);
 
     /* 先走键盘控制器复位，失败再走三重故障 */
@@ -161,7 +161,7 @@ void kernel_status(char *buf, size_t len)
 {
     char tmp[200];
     ksnprintf(tmp, (int)sizeof(tmp),
-              "FhOS 0.1.0-64 | ticks=%u (%uHz) | mem_total=%uKB free=%uKB pages",
+              "Fhzfhos 0.1.0-64 | ticks=%u (%uHz) | mem_total=%uKB free=%uKB pages",
               pit_ticks(), 100u, (u32)pmm_total_kb(), (u32)pmm_free_pages());
     ksnprintf(buf, (int)len, "%s", tmp);
 }
@@ -293,5 +293,5 @@ void fhrpc_init(void)
     frm_need = 0;
     frm_sum = 0;
 
-    fhrpc_log("FhOS-FhRPC v1 ready");
+    fhrpc_log("Fhzfhos-FhRPC v1 ready");
 }

@@ -1,4 +1,4 @@
-/* FhOS 内核入口：清 BSS -> 调 kmain */
+/* Fhzfhos 内核入口：清 BSS -> 调 kmain */
 
 .code32
 .section .text

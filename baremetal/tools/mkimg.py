@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-FhOS Stage1.1 镜像打包器
+Fhzfhos Stage1.1 镜像打包器
 
 磁盘布局（LBA，每扇区 512 字节）：
     LBA 0                : MBR (512B)

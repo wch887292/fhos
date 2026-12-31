@@ -1,5 +1,5 @@
 /* ============================================================
- * FhOS Stage1 - MBR (512 bytes, 16-bit real mode)
+ * Fhzfhos Stage1 - MBR (512 bytes, 16-bit real mode)
  * 职责：仅做一件事——把 Stage2 从磁盘 LBA1 起读入 0x0000:0x7E00 并跳过去。
  * 磁盘访问使用 BIOS INT13h AH=42h（LBA 扩展读），U 盘与硬盘通用。
  * ============================================================ */
@@ -77,7 +77,7 @@ dap_off:    .word 0
 dap_seg:    .word 0
 dap_lba:    .long 0, 0
 
-errmsg:     .asciz "FhOS: boot disk read error"
+errmsg:     .asciz "Fhzfhos: boot disk read error"
 
 /* MBR 签名 */
 .org 510

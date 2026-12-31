@@ -6,7 +6,7 @@
  * 验证表结构合法（不会踩保留位）、US 位逐级传播、
  * 覆盖顺序正确。
  *
- * 这是 FhOS 第一个真正"跑起来"的验证，不是静态 grep。
+ * 这是 Fhzfhos 第一个真正"跑起来"的验证，不是静态 grep。
  * 编译：gcc -O1 -DFHOS_HOST_TEST -o /tmp/ptest host_paging_test.c
  * ============================================================ */
 
@@ -191,7 +191,7 @@ int main(void)
     u64  code_pa = 0x200000ULL;     /* 假装分配到的 2MB 对齐页 */
     u64  stk_pa  = 0x400000ULL;
 
-    out("FhOS paging64 宿主单元测试\n");
+    out("Fhzfhos paging64 宿主单元测试\n");
 
     /* --- 1. 极简自检：walker 对空页表应报未映射 --- */
     rc = walk(0x1000, &phys, &user);

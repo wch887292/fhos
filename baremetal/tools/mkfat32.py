@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-FhOS FAT32 卷镜像生成器（只读场景够用）
+Fhzfhos FAT32 卷镜像生成器（只读场景够用）
 
 生成一个最小可用的 FAT32 卷镜像，供 AHCI 驱动挂载测试：
   - 512 字节扇区，保留区 32 扇区，双 FAT
@@ -99,7 +99,7 @@ def build(size_mb, files):
     bpb[0x34:0x36] = struct.pack('<H', 1)      # drive number
     bpb[0x36] = 0x29
     bpb[0x38:0x3B] = struct.pack('<I', 0x1234ABCD)
-    bpb[0x3B:0x43] = b'FhOS VOL   '
+    bpb[0x3B:0x43] = b'FHZFHOS '
     bpb[0x43:0x4B] = b'FAT32   '
     bpb[510:512] = b'\x55\xAA'
     img[0:SECTOR] = bpb

@@ -6,7 +6,7 @@
 #include "umsched.h"
 
 /* ============================================================
- * FhOS kernel64 主流程
+ * Fhzfhos kernel64 主流程
  * E820 信息块固定在 0x5000（Stage2 采集）
  * ============================================================ */
 
@@ -39,7 +39,7 @@ static void print_banner(void)
 {
     console_set_color(0x0B, 0x00);
     console_puts("============================================================\n");
-    console_puts("   FhOS 0.1.2  (Stage1.8.2) 64-bit LONG MODE\n");
+    console_puts("   Fhzfhos 0.1.2  (Stage1.8.2) 64-bit LONG MODE\n");
     console_puts("   Independent Kernel | x86-64 | Writable FAT32 | Multi-Process CR3 Switch\n");
     console_puts("============================================================\n");
     console_set_color(0x0F, 0x00);
@@ -198,7 +198,7 @@ static void handle_key(char c)
         cmd_line[cmd_len] = 0;
         do_command(cmd_line);
         cmd_len = 0;
-        console_puts("FhOS> ");
+        console_puts("Fhzfhos> ");
     } else if (c == '\b') {
         if (cmd_len > 0) {
             cmd_len--;
@@ -275,7 +275,7 @@ void kmain64(void)
     sti();
     klog("interrupts enabled - system running in long mode");
 
-    console_puts("\nFhOS> ");
+    console_puts("\nFhzfhos> ");
 
     for (;;) {
         fhrpc_poll();

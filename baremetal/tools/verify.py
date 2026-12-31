@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-FhOS Stage1.1 结构验证器（离线，不需要虚拟机）
+Fhzfhos Stage1.1 结构验证器（离线，不需要虚拟机）
 
 校验：
   A. boot32 ELF：32 位、入口 0x10000、段落在加载窗口
@@ -22,6 +22,9 @@ BOOT32_BASE = 0x10000
 BOOT32_LIMIT = 0x10000 + 48 * 1024
 K64_BASE = 0x1C000
 K64_LIMIT = 0x1C000 + 256 * 1024
+# 静态 BSS/栈运行时可超出 256KB 磁盘加载窗，但必须留在 640KB 常规内存内、
+# 且避开 0xA0000 起的 VGA/BIOS 保留区；取 512KB 作为保守上界。
+K64_RUNTIME_LIMIT = 0x80000
 
 STAGE2_SECTORS = 31
 BOOT32_SECTORS = 96
@@ -59,7 +62,9 @@ def load_elf(path):
     return data, e_entry, e_phoff, e_phnum, e_phentsize, ph_fmt, w64
 
 
-def check_elf(path, expect64, base, limit, label):
+def check_elf(path, expect64, base, limit, label, runtime_limit=None):
+    # runtime_limit：BSS 等零填充在运行时可超出“磁盘加载窗口”，但必须落在
+    # 实机可用的物理内存上界内。kernel64 的大 BSS（PMM 位图/页表）不占镜像。
     elf = load_elf(path)
     if elf is None:
         return
@@ -69,7 +74,8 @@ def check_elf(path, expect64, base, limit, label):
           "ELF64" if w64 else "ELF32")
     check(f"{label} 入口 == 0x{base:x}", e_entry == base, f"实际 0x{e_entry:x}")
 
-    in_window, has_load = True, False
+    in_window, bss_ok, has_load = True, True, False
+    rt_limit = runtime_limit if runtime_limit is not None else limit
     for i in range(e_phnum):
         off = e_phoff + i * e_phentsize
         if w64:
@@ -79,16 +85,23 @@ def check_elf(path, expect64, base, limit, label):
         if p_type != 1:
             continue
         has_load = True
-        # filesz == 0 的段是纯 bss：不写镜像、只占运行时内存，
-        # 不参与"能否装进加载窗口"的判断（它由 PMM 保留区保证可写）。
-        if p_filesz == 0:
-            continue
-        if not (base <= p_vaddr < limit):
-            in_window = False
-        if p_vaddr + p_memsz > limit:
-            in_window = False
+        # 磁盘加载窗口只卡真正从镜像读入的 file-backed 字节（p_filesz）。
+        if p_filesz > 0:
+            if not (base <= p_vaddr < limit):
+                in_window = False
+            if p_vaddr + p_filesz > limit:
+                in_window = False
+        # memsz>filesz 的尾部是 BSS 零填充（含纯 BSS 段）：不占磁盘，
+        # 但运行时要占物理内存，统一卡运行时上界；早期引导无独立上界时仍用 limit。
+        if p_vaddr + p_memsz > rt_limit:
+            bss_ok = False
 
-    check(f"{label} 段全部落在加载窗口", in_window, f"0x{base:x}-0x{limit:x}")
+    check(f"{label} 文件段全部落在加载窗口", in_window, f"0x{base:x}-0x{limit:x}")
+    if runtime_limit is not None:
+        check(f"{label} BSS/运行时镜像低于常规内存上界", bss_ok,
+              f"0x{base:x}-0x{rt_limit:x}")
+    else:
+        check(f"{label} 运行时段全部落在加载窗口", bss_ok, f"0x{base:x}-0x{limit:x}")
     check(f"{label} 至少一个可加载段", has_load)
 
 
@@ -876,6 +889,7 @@ def check_stage182(base):
     check("S1.8.2 堆程序逐页写校验", "shlq $12, %rax" in hy)
     check("S1.8.2 控制台 heap 命令", 'strcmp(cmd, "heap") == 0' in km)
     check("S1.8.2 banner 标 Stage1.8.2", "Stage1.8.2" in km)
+    check("系统显示名已改为 Fhzfhos", "Fhzfhos" in km and "Fhzfhos>" in km)
 
     # ---- 内核栈必须落在 PMM 保留区内（否则大量分页会把栈踩掉）----
     ent = _src(base, "kernel64/entry64.S")
@@ -890,7 +904,8 @@ def main():
     check_elf(os.path.join(base, "build/boot32.elf"), False,
               BOOT32_BASE, BOOT32_LIMIT, "boot32")
     k64_elf = os.path.join(base, "build/kernel64.elf")
-    check_elf(k64_elf, True, K64_BASE, K64_LIMIT, "kernel64")
+    check_elf(k64_elf, True, K64_BASE, K64_LIMIT, "kernel64",
+              runtime_limit=K64_RUNTIME_LIMIT)
     check_elf_symbols(k64_elf, [
         "proc_create", "proc_destroy", "proc_current",
         "proc_add_thread", "proc_alloc_handle",
@@ -920,7 +935,7 @@ def main():
     check_hosttests(base)
 
     print("=" * 62)
-    print("FhOS Stage1.8.2 验证（4KB 按需分页 + 32MB 映像 + 用户堆）")
+    print("Fhzfhos Stage1.8.2 验证（4KB 按需分页 + 32MB 映像 + 用户堆）")
     print("=" * 62)
     passed = 0
     for name, ok, detail in results:

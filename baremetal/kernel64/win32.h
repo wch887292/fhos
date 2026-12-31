@@ -9,7 +9,7 @@
  * 三层分工：
  *   1) 内核：syscall 表里 SYS_W32_*（真正的实现：写控制台、退出、睡眠……）
  *   2) 用户态 stub 页：每个导出符号一小段胶水，把 Windows 调用约定
- *      （rcx/rdx/r8/r9）翻译成 FhOS 调用约定（rdi/rsi/rdx/r10），
+ *      （rcx/rdx/r8/r9）翻译成 Fhzfhos 调用约定（rdi/rsi/rdx/r10），
  *      然后 syscall，再 ret —— 用户程序看到的仍是"调了个函数"。
  *   3) 装载器：解析 PE 导入表，把 IAT 每一项指向对应的 stub。
  *

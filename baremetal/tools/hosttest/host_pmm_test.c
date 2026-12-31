@@ -100,7 +100,7 @@ int main(void)
     void *a, *b;
     u64 free_before, free_after;
 
-    out("FhOS pmm.c 宿主单元测试\n");
+    out("Fhzfhos pmm.c 宿主单元测试\n");
 
     build_e820();
     pmm_init((u64)e820buf);

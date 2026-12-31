@@ -89,13 +89,13 @@ void kernel_panic(const char *msg, struct regs *r)
 {
     cli();
     console_set_color(0x0F, 0x04);
-    console_printf("\n*** FhOS KERNEL PANIC: %s ***\n", msg);
+    console_printf("\n*** Fhzfhos KERNEL PANIC: %s ***\n", msg);
     console_printf("int=%u err=0x%x rip=0x%x cs=0x%x rflags=0x%x\n",
                    (u32)r->int_no, (u32)r->err_code,
                    (u32)r->rip, (u32)r->cs, (u32)r->rflags);
     console_printf("System halted. Reset to reboot.\n");
 
-    serial_puts("\n*** FhOS KERNEL PANIC: ");
+    serial_puts("\n*** Fhzfhos KERNEL PANIC: ");
     serial_puts(msg);
     fhrpc_log("PANIC");
     for (;;) hlt();

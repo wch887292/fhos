@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-FhOS - FhRPC 串口客户端（fhcode 控制平面侧）
+Fhzfhos - FhRPC 串口客户端（fhcode 控制平面侧）
 
-用途：通过串口（COM1 / USB 转串口）与 FhOS 内核通信。
+用途：通过串口（COM1 / USB 转串口）与 Fhzfhos 内核通信。
 - 实体机：USB 转 RS232(TTL) 模块接主板 COM 针脚
 - 虚拟机：QEMU `-serial pipe:/tmp/fhos` 或 `-serial stdio`
 
@@ -283,7 +283,7 @@ def hexdump(data: bytes, base: int = 0):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="FhOS FhRPC 串口客户端")
+    ap = argparse.ArgumentParser(description="Fhzfhos FhRPC 串口客户端")
     ap.add_argument("--port", required=True, help="串口设备，如 COM3 / /dev/ttyUSB0")
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("action", choices=["ping", "info", "print", "memdump", "reboot", "monitor", "dump"])

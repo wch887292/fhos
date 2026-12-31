@@ -3,11 +3,11 @@
  *
  * 用 mingw-w64 交叉编译，导入 kernel32.dll 的
  *   GetStdHandle / WriteFile / GetTickCount64 / CloseHandle / ExitProcess
- * 链接基址设成 FhOS 的用户映像基址 0x8000000000，因此不需要重定位。
+ * 链接基址设成 Fhzfhos 的用户映像基址 0x8000000000，因此不需要重定位。
  *
- * 它没有任何 FhOS 私有 syscall：只调 Windows API。
- * FhOS 装载它时会解析导入表、把 IAT 指向用户态 stub 页，
- * stub 再把 Windows 调用约定翻译成 FhOS syscall。
+ * 它没有任何 Fhzfhos 私有 syscall：只调 Windows API。
+ * Fhzfhos 装载它时会解析导入表、把 IAT 指向用户态 stub 页，
+ * stub 再把 Windows 调用约定翻译成 Fhzfhos syscall。
  * ============================================================ */
 
 typedef void        *HANDLE;
@@ -23,7 +23,7 @@ __declspec(dllimport) void    __stdcall ExitProcess(DWORD code);
 
 void _start(void)
 {
-    static const char msg1[] = "[WIN32] hello from a real Windows PE32+ (mingw-w64) running on FhOS\r\n";
+    static const char msg1[] = "[WIN32] hello from a real Windows PE32+ (mingw-w64) running on Fhzfhos\r\n";
     static const char msg2[] = "[WIN32] GetStdHandle + WriteFile worked; CloseHandle/ExitProcess next\r\n";
     HANDLE h = GetStdHandle((DWORD)-11);          /* STD_OUTPUT_HANDLE */
     DWORD written = 0;

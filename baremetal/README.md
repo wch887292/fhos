@@ -1,4 +1,4 @@
-# FhOS 64-bit
+# Fhzfhos 64-bit
 
 [![ci](https://github.com/wch887292/fhos/actions/workflows/ci.yml/badge.svg)](https://github.com/wch887292/fhos/actions/workflows/ci.yml)
 
@@ -15,7 +15,7 @@
         + 4 个 ring3 进程同队列轮转、切换时换 CR3 与 TSS.RSP0 + PE32+ 映像从 FAT32 装载后 ring3 执行
         + 用户堆按需分页（heap 命令：8MB 窗口、8192 次缺页逐页补）+ PE 映像 32MB 窗口逐页铺开
         + PE 导入表解析 + 用户态 stub 页 + 最小 Win32 ABI（KERNEL32 9 个符号），
-          mingw-w64 交叉编译的真 hello.exe 在 FhOS 上跑起来并打出中文/英文输出
+          mingw-w64 交叉编译的真 hello.exe 在 Fhzfhos 上跑起来并打出中文/英文输出
         + 用户态 CRT 支撑库 fhcrt（49 个导出符号：__tmainCRTStartup 链路所需的 msvcrt/KERNEL32
           全解析）+ TEB/TLS（NT_TIB 布局 + GS base）+ 按值传字符 syscall，
           标准 `#include <stdio.h>` + 普通 `main()` 的程序不写 `_start` 也能跑，printf 真出字
@@ -53,7 +53,7 @@
 ## 目录结构
 
 ```
-FhOS/
+Fhzfhos/
 ├── Makefile                  一键构建（32 位引导 + 64 位内核双目标）
 ├── boot/
 │   ├── mbr.S                 MBR：读 Stage2 并跳转

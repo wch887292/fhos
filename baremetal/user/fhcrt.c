@@ -1,5 +1,5 @@
 /* ============================================================
- * fhcrt —— FhOS 的用户态 CRT 支撑库（Stage1.8.4）
+ * fhcrt —— Fhzfhos 的用户态 CRT 支撑库（Stage1.8.4）
  *
  * 为什么需要它：
  *   mingw-w64 编出来的标准程序（普通 main()）在启动前要跑 mainCRTStartup，
@@ -25,7 +25,7 @@ typedef unsigned short     u16;
 typedef unsigned char      u8;
 typedef unsigned long long size_t_f;
 
-/* ---- FhOS 系统调用 ---- */
+/* ---- Fhzfhos 系统调用 ---- */
 #define SYS_FC_WRITE 40u        /* (buf, len) -> 写控制台+串口 */
 #define SYS_FC_BRK   41u        /* (need) -> 新堆顶，失败 0 */
 #define SYS_FC_EXIT  42u        /* (code) 不返回 */
@@ -915,7 +915,7 @@ int _findclose(long long handle)
     return 0;
 }
 
-/* _fullpath：FhOS 只有根目录，"绝对化"就等于原样返回 */
+/* _fullpath：Fhzfhos 只有根目录，"绝对化"就等于原样返回 */
 char *_fullpath(char *abs, const char *rel, size_t_f maxlen)
 {
     u32 i = 0;

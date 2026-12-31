@@ -3,7 +3,7 @@
 
 只做"能装载、能执行"这一件事：
   - 一个 .text 节（代码 + 内联字符串，RIP 相对寻址）
-  - ImageBase 固定为 0x8000000000（FhOS 用户代码段基址）
+  - ImageBase 固定为 0x8000000000（Fhzfhos 用户代码段基址）
   - Subsystem = CUI，无导入表、无重定位
 loader 侧按节表把节内容搬到 ImageBase+VirtualAddress 即可运行。
 

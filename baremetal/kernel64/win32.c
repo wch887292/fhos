@@ -21,7 +21,7 @@ extern u8 _binary_fhcrt_bin_end[];
 #define DIR_IMPORT_OFF    120u        /* PE32+ 可选头里 DataDirectory[1] 的偏移 */
 #define IMP_DESC_SIZE     20u
 
-/* Windows 调用约定 -> FhOS 调用约定 的胶水模式 */
+/* Windows 调用约定 -> Fhzfhos 调用约定 的胶水模式 */
 #define WM_NONE  0u                   /* 无参数 */
 #define WM_ARG1  1u                   /* rcx -> rdi */
 #define WM_ARG4  2u                   /* rcx,rdx,r8,r9 -> rdi,rsi,rdx,r10（WriteFile 系） */
