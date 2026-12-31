@@ -716,6 +716,45 @@ def check_stage17(base):
     check("S1.8.6 paging_user_phys 返回含页内偏移的完整物理地址（大页 21 位）",
           "virt & 0x1FFFFFULL" in pg64)
 
+    # ---- Stage1.8.7：目录遍历 + 追加写 ----
+    check("S1.8.7 新增追加/大小/目录/Find 系统调用号 50-56",
+          all(f"SYS_{n}" in sch for n in ("FILE_APPEND", "FILE_SIZE", "DIR_ENTRY",
+                                          "W32_FINDFIRST", "W32_FINDNEXT",
+                                          "W32_FINDCLOSE", "W32_GETFILEATTR")))
+    check("S1.8.7 新系统调用全部挂进 sys_table",
+          all(f"[SYS_{n}]" in sc for n in ("FILE_APPEND", "FILE_SIZE", "DIR_ENTRY",
+                                          "W32_FINDFIRST", "W32_FINDNEXT",
+                                          "W32_FINDCLOSE", "W32_GETFILEATTR")))
+    check("S1.8.7 追加写是真追加：补链尾而不是读整文件再覆盖",
+          "fat32_append_file" in fat32 and "fat_set_entry(last, nc)" in fat32
+          and "wr32(secbuf + slot_off + 0x1C, old_size + len)" in fat32)
+    check("S1.8.7 追加前校验簇链容量不小于已声明大小（不猜）",
+          "old_size > have * csize" in fat32)
+    check("S1.8.7 目录遍历按序号取条目，内核不持有游标",
+          "int fat32_dir_entry(u32 dir_cluster, u32 index" in fat32
+          and "u32  idx;" in sc)
+    check("S1.8.7 通配符匹配支持 * 与 ?（大小写不敏感）",
+          "int fat32_match(" in fat32 and "star_p" in fat32)
+    check("S1.8.7 fseek 支持 SET/CUR/END 三种 whence",
+          "vfs_tell(fd) + off" in sc and "vfs_size(fd) + off" in sc)
+    check("S1.8.7 追加流缓冲偏移与对外 pos 分开记（wbase/nwritten）",
+          "f->nwritten" in crt and "f->wbase + off" in crt)
+    check("S1.8.7 fhcrt 导出 opendir/readdir/closedir",
+          all(f'"{n}"' in mkfh for n in ("opendir", "readdir", "closedir")))
+    check("S1.8.7 fhcrt 导出 msvcrt 的 _findfirst64/_findnext64/_findclose",
+          all(f'"{n}"' in mkfh for n in ("_findfirst64", "_findnext64", "_findclose")))
+    check("S1.8.7 readdir 返回的结构对齐 mingw dirent.h（268 字节）",
+          "static u8 de[268]" in crt)
+    check("S1.8.7 Win32 层新增 FindFirstFileA/FindNextFileA/FindClose/GetFileAttributesA",
+          all(f'"{n}"' in src("kernel64/win32.c") for n in
+              ("FindFirstFileA", "FindNextFileA", "FindClose", "GetFileAttributesA")))
+    check("S1.8.7 stub 支持两参数调用约定（rcx,rdx -> rdi,rsi）",
+          "WM_ARG2" in src("kernel64/win32.c"))
+    check("S1.8.7 GetFileAttributesA 把根路径判为目录（否则 opendir 提前返回）",
+          "return 0x10u" in sc and "fn[0] == '.'" in sc)
+    check("S1.8.7 Find 句柄槽在进程回收时清理",
+          "win32_find_reset" in sc)
+
     check("S1.7 banner 标 Stage1.7+（含 1.8.x 迭代）",
           "Stage1.7" in kmain or "Stage1.8" in kmain)
 

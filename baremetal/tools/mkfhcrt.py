@@ -24,7 +24,8 @@ EXPORT_NAMES = [
     "strerror", "strlen", "strncmp", "vfprintf", "wcslen",
     # ---- 文件 I/O（Stage1.8.6）----
     "fopen", "fclose", "fread", "fseek", "ftell", "fflush", "rewind",
-    "fgetc", "fgets", "fputs", "puts", "putchar", "feof", "ferror",
+    "fgetc", "fgets", "fputs", "opendir", "readdir", "closedir",
+    "_findfirst64", "_findnext64", "_findclose", "_fullpath", "strcpy", "strncpy", "puts", "putchar", "feof", "ferror",
     "clearerr", "remove",
     # ---- kernel32 ----
     "DeleteCriticalSection", "EnterCriticalSection", "GetLastError",

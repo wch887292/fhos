@@ -277,11 +277,19 @@ static u64 nt_file_read(u64 a, u64 b, u64 c, u64 d, u64 e)
     return (u64)total;
 }
 
+/* whence：0 SET / 1 CUR / 2 END。1.8.6 之前这里把所有 whence 都当绝对偏移，
+ * 于是 fseek(f, 0, SEEK_END) 被当成"回到开头"，读流追加逻辑会算错起点。 */
 static u64 nt_file_seek(u64 a, u64 b, u64 c, u64 d, u64 e)
 {
-    (void)c; (void)d; (void)e;
-    if (vfs_seek((int)a, b) != 0) return (u64)-1;
-    return b;
+    int fd = (int)a;
+    u64 off = b, target = b;
+
+    (void)d; (void)e;
+    if ((u32)c == 1u) target = vfs_tell(fd) + off;
+    else if ((u32)c == 2u) target = vfs_size(fd) + off;
+
+    if (vfs_seek(fd, target) != 0) return (u64)-1;
+    return vfs_tell(fd);
 }
 
 /* 整文件覆盖写：FAT32 写路径每次新建/覆盖整个文件，没有随机写，
@@ -311,6 +319,226 @@ static u64 nt_file_writeout(u64 a, u64 b, u64 c, u64 d, u64 e)
     pmm_free_2m(tmp);
     klog("file: writeout '%s' %u bytes rc=%d", name, (u32)len, rc);
     return (rc == 0) ? (u64)len : (u64)-4;
+}
+
+/* 追加写：整段交给 fat32_append_file，不存在就新建。
+ * 上限同样是 2MB 中转页（超过就先报错，不半途写）。 */
+static u64 nt_file_append(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    struct process *p = proc_current();
+    char name[VFS_NAME_MAX + 4];
+    u32 len = (u32)c;
+    u8 *tmp;
+    int rc;
+
+    (void)d; (void)e;
+    if (!p || !a || !b) return (u64)-1;
+    if (len == 0) return 0;
+    if (len > PAGE_2M - 4096) return (u64)-2;
+    if (sc_read_str(p->pml4, a, name, sizeof(name)) != 0) return (u64)-1;
+
+    tmp = (u8 *)pmm_alloc_2m();
+    if (!tmp) return (u64)-3;
+    memset(tmp, 0, PAGE_2M);
+    if (win32_uread(p->pml4, b, tmp, len) != 0) { pmm_free_2m(tmp); return (u64)-1; }
+
+    rc = fat32_append_file(name, tmp, len);
+    pmm_free_2m(tmp);
+    klog("file: append '%s' %u bytes rc=%d", name, (u32)len, rc);
+    return (rc == 0) ? (u64)len : (u64)-4;
+}
+
+static u64 nt_file_size(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    struct process *p = proc_current();
+    struct vnode vn;
+    char name[VFS_NAME_MAX + 4];
+
+    (void)b; (void)c; (void)d; (void)e;
+    if (!p || !a) return (u64)-1;
+    if (sc_read_str(p->pml4, a, name, sizeof(name)) != 0) return (u64)-1;
+    if (fat32_lookup(fat32_root_cluster(), name, &vn) != 0) return (u64)-1;
+    return vn.size;
+}
+
+/* ---------- Stage1.8.7：目录遍历 ----------
+ * 用户态结构（fhcrt 与 Win32 层共用）：
+ *   struct fdir_raw { u32 attr; u32 size; char name[64]; }   // 72 字节
+ * 内核不持有目录游标，序号由用户态递增，进程退出不会泄漏内核资源。 */
+struct fdir_raw {
+    u32  attr;
+    u32  size;
+    char name[64];
+};
+
+static u64 nt_dir_entry(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    struct process *p = proc_current();
+    struct vnode vn;
+    struct fdir_raw r;
+    int rc;
+
+    (void)c; (void)d; (void)e;
+    if (!p || !b) return (u64)-1;
+
+    rc = fat32_dir_entry(fat32_root_cluster(), (u32)a, &vn);
+    if (rc != 0) return (u64)(rc > 0 ? 1 : -1);      /* 1=结束 / -1=错 */
+
+    memset(&r, 0, sizeof(r));
+    r.attr = (vn.type == VNODE_DIR) ? 0x10u : 0x20u;
+    r.size = (u32)vn.size;
+    {
+        u32 i;
+        for (i = 0; i < sizeof(r.name) - 1 && vn.name[i]; i++) r.name[i] = vn.name[i];
+        r.name[i] = 0;
+    }
+    if (win32_uwrite(p->pml4, b, &r, sizeof(r)) != 0) return (u64)-1;
+    return 0;
+}
+
+/* ---------- Stage1.8.7：Win32 FindFirstFileA / FindNextFileA ----------
+ * 句柄是内核里的小槽位号（每进程共享一张表，进程退出时由 umsched 清）。
+ * 只做模式匹配 + 填 WIN32_FIND_DATAA，不做时间戳、不做长文件名。 */
+#define FIND_SLOTS 8
+
+struct find_slot {
+    int  used;
+    u32  idx;
+    u32  pid;
+    char pat[VFS_NAME_MAX];
+};
+
+static struct find_slot g_find[FIND_SLOTS];
+
+/* WIN32_FIND_DATAA 关键偏移 */
+#define FD_ATTR_OFF 0x00
+#define FD_NAME_OFF 0x04        /* cFileName[260] */
+#define FD_ALT_OFF  0x108       /* cAlternateFileName[14] */
+#define FD_SZHI_OFF 0x20        /* nFileSizeHigh */
+#define FD_SZLO_OFF 0x24        /* nFileSizeLow  */
+#define FD_SIZE     0x140
+
+static void find_fill(u64 *pml4, u64 dst, const struct vnode *vn)
+{
+    u8 buf[FD_SIZE];
+    u32 i;
+
+    memset(buf, 0, sizeof(buf));
+    *(u32 *)(buf + FD_ATTR_OFF) = (vn->type == VNODE_DIR) ? 0x10u : 0x20u;
+    *(u32 *)(buf + FD_SZHI_OFF) = (u32)(vn->size >> 32);
+    *(u32 *)(buf + FD_SZLO_OFF) = (u32)(vn->size & 0xFFFFFFFFu);
+    for (i = 0; i < 259 && vn->name[i]; i++) buf[FD_NAME_OFF + i] = (u8)vn->name[i];
+    win32_uwrite(pml4, dst, buf, sizeof(buf));
+}
+
+/* 从 idx 起找下一个匹配项；找到就回填并推进 idx */
+static int find_next_match(u64 *pml4, struct find_slot *sl, u64 dst)
+{
+    struct vnode vn;
+    u32 guard = 0;
+
+    while (guard++ < 4096) {
+        int rc = fat32_dir_entry(fat32_root_cluster(), sl->idx, &vn);
+        sl->idx++;
+        if (rc != 0) return (rc > 0) ? 0 : -1;
+        /* 通配符里混了路径就直接忽略路径部分（只支持根目录） */
+        if (!fat32_match(sl->pat, vn.name)) continue;
+        find_fill(pml4, dst, &vn);
+        return 1;
+    }
+    return 0;
+}
+
+static u64 nt_w32_findfirst(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    struct process *p = proc_current();
+    char path[VFS_NAME_MAX + 8], pat[VFS_NAME_MAX];
+    u32 i, k = 0, slot = FIND_SLOTS;
+    (void)c; (void)d; (void)e;
+
+    if (!p || !a || !b) return (u64)-1;
+    if (sc_read_str(p->pml4, a, path, sizeof(path)) != 0) return (u64)-1;
+
+    /* 取文件名部分："*.TXT" / ".\*" / "/" 都归一成模式串 */
+    {
+        u32 start = 0;
+        for (i = 0; path[i]; i++)
+            if (path[i] == '\\' || path[i] == '/' || path[i] == ':') start = i + 1;
+        for (i = start; path[i] && k + 1 < sizeof(pat); i++) pat[k++] = path[i];
+        pat[k] = 0;
+        if (k == 0) { pat[0] = '*'; pat[1] = 0; }
+    }
+
+    for (i = 0; i < FIND_SLOTS; i++) if (!g_find[i].used) { slot = i; break; }
+    if (slot == FIND_SLOTS) return (u64)-1;
+
+    g_find[slot].used = 1;
+    g_find[slot].idx  = 0;
+    g_find[slot].pid  = p->pid;
+    memset(g_find[slot].pat, 0, sizeof(g_find[slot].pat));
+    for (i = 0; i + 1 < sizeof(g_find[slot].pat) && pat[i]; i++)
+        g_find[slot].pat[i] = pat[i];
+
+    if (find_next_match(p->pml4, &g_find[slot], b) != 1) {
+        g_find[slot].used = 0;
+        return (u64)-1;
+    }
+    klog("find: pattern '%s' -> handle %u", g_find[slot].pat, slot);
+    return (u64)slot;
+}
+
+static u64 nt_w32_findnext(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    struct process *p = proc_current();
+    u32 slot = (u32)a;
+    (void)c; (void)d; (void)e;
+
+    if (!p || !b) return 0;
+    if (slot >= FIND_SLOTS || !g_find[slot].used) return 0;
+    return (find_next_match(p->pml4, &g_find[slot], b) == 1) ? 1 : 0;
+}
+
+static u64 nt_w32_findclose(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    u32 slot = (u32)a;
+    (void)b; (void)c; (void)d; (void)e;
+    if (slot >= FIND_SLOTS) return 0;
+    g_find[slot].used = 0;
+    return 1;
+}
+
+/* GetFileAttributesA：mingw 的 opendir/statt 先问"这个路径是不是目录"。
+ * FhOS 只有根目录，所以 "" "." "\\" "/" 这类根路径必须先回 0x10，
+ * 否则 opendir 在真正调 FindFirstFile 之前就返回 NULL（1.8.7 实机首跑就撞在这）。 */
+static u64 nt_w32_getfileattr(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    struct process *p = proc_current();
+    struct vnode vn;
+    char name[VFS_NAME_MAX + 4];
+    char fn[VFS_NAME_MAX + 4];
+    u32 i, k = 0;
+
+    (void)b; (void)c; (void)d; (void)e;
+    if (!p) return (u64)-1;
+    name[0] = 0;
+    if (a && sc_read_str(p->pml4, a, name, sizeof(name)) != 0) return (u64)-1;
+
+    /* 去掉设备前缀与目录部分，只留文件名 */
+    for (i = 0; name[i]; i++)
+        if (name[i] == '\\' || name[i] == '/' || name[i] == ':') k = i + 1;
+    for (i = 0; name[k + i] && i + 1 < sizeof(fn); i++) fn[i] = name[k + i];
+    fn[i] = 0;
+    if (!fn[0] || (fn[0] == '.' && !fn[1])) return 0x10u;      /* 根 */
+
+    if (fat32_lookup(fat32_root_cluster(), fn, &vn) != 0) return (u64)-1;
+    return (vn.type == VNODE_DIR) ? 0x10u : 0x20u;
+}
+
+void win32_find_reset(u32 pid)
+{
+    u32 i;
+    for (i = 0; i < FIND_SLOTS; i++)
+        if (g_find[i].used && g_find[i].pid == pid) g_find[i].used = 0;
 }
 
 static u64 nt_fc_write(u64 a, u64 b, u64 c, u64 d, u64 e)
@@ -417,6 +645,13 @@ static sys_fn sys_table[] = {
     [SYS_FILE_READ]        = nt_file_read,
     [SYS_FILE_SEEK]        = nt_file_seek,
     [SYS_FILE_WRITEOUT]    = nt_file_writeout,
+    [SYS_FILE_APPEND]      = nt_file_append,
+    [SYS_FILE_SIZE]        = nt_file_size,
+    [SYS_DIR_ENTRY]        = nt_dir_entry,
+    [SYS_W32_FINDFIRST]    = nt_w32_findfirst,
+    [SYS_W32_FINDNEXT]     = nt_w32_findnext,
+    [SYS_W32_FINDCLOSE]    = nt_w32_findclose,
+    [SYS_W32_GETFILEATTR]  = nt_w32_getfileattr,
 };
 
 #define SYS_COUNT (sizeof(sys_table) / sizeof(sys_table[0]))

@@ -581,3 +581,162 @@ int fat32_write_file_console(const char *name, const char *text)
     console_printf("fat32: wrote '%s' %u bytes\n", name, len);
     return 0;
 }
+
+/* ============================================================
+ * Stage1.8.7：追加写 + 目录遍历
+ *
+ * 追加写不用"读整文件—拼—覆盖写"那种假追加：
+ * 直接在簇链尾部续写，旧簇一个都不释放，只补链尾空格 + 申请新簇，
+ * 最后把目录项里的 size 改成 old+len。这样追加大文件也不会把
+ * 2MB 中转页撑爆。
+ *
+ * 目录遍历做成"按序号取第 index 个有效条目"，内核不持有游标：
+ * 游标放在用户态（fhcrt 的 DIR 结构 / Win32 find handle），
+ * 内核这次调用结束后没有任何状态需要回收，进程崩了也不会漏。
+ * 代价是每次调用要从目录头重扫一遍，根目录这种几十项的量级完全够用。
+ * ============================================================ */
+
+int fat32_match(const char *pat, const char *name)
+{
+    const char *p = pat, *n = name;
+    const char *star_p = 0, *star_n = 0;
+
+    if (!pat || !name) return 0;
+    /* 空模式 / "*" / "*.*" 都表示全部 */
+    if (!*pat) return 1;
+
+    while (*n) {
+        int a = (*p >= 'a' && *p <= 'z') ? *p - 'a' + 'A' : *p;
+        int b = (*n >= 'a' && *n <= 'z') ? *n - 'a' + 'A' : *n;
+        if (*p == '?' || (a && a == b)) {
+            p++; n++;
+        } else if (*p == '*') {
+            star_p = p++;            /* 记住星号位置，回退用 */
+            star_n = n;
+        } else if (star_p) {
+            p = star_p + 1;          /* 让星号多吃一个字符，重试 */
+            n = ++star_n;
+        } else {
+            return 0;
+        }
+    }
+    while (*p == '*') p++;
+    return *p == 0;
+}
+
+int fat32_dir_entry(u32 dir_cluster, u32 index, struct vnode *out)
+{
+    u8 secbuf[512];
+    u32 c, seen = 0, guard = 0;
+
+    if (!vol.mounted || !out) return -1;
+    if (dir_cluster < 2 || dir_cluster >= FAT_EOC) dir_cluster = vol.root_cluster;
+
+    c = dir_cluster;
+    while (c >= 2 && c < FAT_EOC && guard++ < 0x10000) {
+        u32 base = cluster_to_sector(c);
+        u32 s;
+        for (s = 0; s < vol.spc; s++) {
+            u32 i;
+            if (blk_read(base + s, secbuf, 1) != 0) return -1;
+            for (i = 0; i + 32 <= sizeof(secbuf); i += 32) {
+                const u8 *e = secbuf + i;
+                if (e[0] == 0x00) return 1;                 /* 目录结束 */
+                if (e[0] == 0xE5) continue;                  /* 已删除 */
+                if ((e[0x0B] & 0x0F) == 0x0F) continue;      /* 长名槽 */
+                if (e[0x0B] & 0x08) continue;                /* 卷标 */
+                if (seen == index) {
+                    memset(out, 0, sizeof(*out));
+                    entry_name(e, out->name, sizeof(out->name));
+                    out->size          = rd32(e + 0x1C);
+                    out->start_cluster = rd16(e + 0x1A) | ((u32)rd16(e + 0x14) << 16);
+                    out->parent_cluster = dir_cluster;
+                    out->type          = (e[0x0B] & 0x10) ? VNODE_DIR : VNODE_FILE;
+                    return 0;
+                }
+                seen++;
+            }
+        }
+        c = fat_next_cluster(c);
+    }
+    return 1;
+}
+
+int fat32_append_file(const char *name, const u8 *data, u32 len)
+{
+    struct vnode old;
+    u32 csize, old_size, need, have = 0, c, last = 0, off, guard = 0;
+    u32 slot_sec = 0, slot_off = 0;
+    u8 secbuf[512];
+
+    if (!vol.mounted) return -1;
+    if (!name || !name[0]) return -1;
+    if (len == 0) return 0;
+
+    /* 文件不存在：等同新建（语义与 Win32 "a" 一致） */
+    if (fat32_lookup(vol.root_cluster, name, &old) != 0)
+        return fat32_write_file(name, data, len);
+    if (old.type != VNODE_FILE) return -6;
+
+    csize    = cluster_size_bytes();
+    old_size = (u32)old.size;
+    need     = (old_size + len + csize - 1) / csize;
+    if (need == 0) need = 1;
+
+    /* 数链长并记住尾簇（链必须覆盖已声明的大小，否则拒绝，不猜） */
+    c = old.start_cluster;
+    while (c >= 2 && c < FAT_EOC && guard++ < 0x100000) {
+        last = c;
+        have++;
+        c = fat_next_cluster(c);
+    }
+    if (last == 0) return -7;
+    if (old_size > have * csize) return -8;
+    if (have == 0) {                       /* 空文件但目录项里没簇号：走覆盖写重建 */
+        return fat32_write_file(name, data, len);
+    }
+
+    /* 补足簇链：新簇清零后挂到尾簇后面，再接 EOC */
+    while (have < need) {
+        u32 nc = fat_find_free();
+        if (nc == 0) return -2;            /* 数据区满：已挂上的簇不回收，只报错 */
+        if (zero_cluster(nc) != 0) return -4;
+        if (fat_set_entry(last, nc) != 0) return -4;
+        if (fat_set_entry(nc, FAT_EOC) != 0) return -4;
+        last = nc;
+        have++;
+    }
+
+    /* 定位到 old_size 所在的簇与簇内偏移，顺序往后写 */
+    {
+        u32 skip = old_size / csize;
+        c = old.start_cluster;
+        for (u32 k = 0; k < skip && c >= 2 && c < FAT_EOC; k++)
+            c = fat_next_cluster(c);
+        off = old_size % csize;
+    }
+    {
+        u32 done = 0;
+        while (done < len && c >= 2 && c < FAT_EOC) {
+            u32 chunk = len - done;
+            u32 room  = csize - off;
+            if (chunk > room) chunk = room;
+            if (write_in_cluster(c, off, data + done, chunk) != 0) return -4;
+            done += chunk;
+            if (done >= len) break;
+            off = 0;
+            c = fat_next_cluster(c);
+        }
+        if (done < len) return -9;
+    }
+
+    /* 目录项大小 = old + len（原地改，其余字段不动） */
+    if (dir_find_named_slot(vol.root_cluster, name, &slot_sec, &slot_off) != 0)
+        return -3;
+    if (blk_read(slot_sec, secbuf, 1) != 0) return -4;
+    wr32(secbuf + slot_off + 0x1C, old_size + len);
+    if (blk_write(slot_sec, secbuf, 1) != 0) return -4;
+
+    blk_flush();
+    return 0;
+}

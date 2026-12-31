@@ -79,3 +79,9 @@ u64 vfs_size(int fd)
     if (fd < 0 || fd >= VFS_MAX_OPEN || !fd_table[fd].used) return 0;
     return fd_table[fd].node->size;
 }
+
+u64 vfs_tell(int fd)
+{
+    if (fd < 0 || fd >= VFS_MAX_OPEN || !fd_table[fd].used) return 0;
+    return fd_table[fd].offset;
+}

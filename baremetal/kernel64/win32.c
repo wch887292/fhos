@@ -26,6 +26,7 @@ extern u8 _binary_fhcrt_bin_end[];
 #define WM_ARG1  1u                   /* rcx -> rdi */
 #define WM_ARG4  2u                   /* rcx,rdx,r8,r9 -> rdi,rsi,rdx,r10（WriteFile 系） */
 #define WM_EXIT  3u                   /* rcx -> rdi，syscall 后 hlt 不再返回 */
+#define WM_ARG2  4u                   /* rcx,rdx -> rdi,rsi（FindFirstFile 系） */
 
 struct win_sym {
     const char *dll;
@@ -44,6 +45,10 @@ static const struct win_sym win_syms[] = {
     { "kernel32.dll", "GetCurrentProcessId", 15u, WM_NONE },
     { "kernel32.dll", "CloseHandle",         16u, WM_ARG1 },
     { "kernel32.dll", "GetLastError",         0u, WM_NONE },
+    { "kernel32.dll", "FindFirstFileA",      53u, WM_ARG2 },
+    { "kernel32.dll", "FindNextFileA",       54u, WM_ARG2 },
+    { "kernel32.dll", "FindClose",           55u, WM_ARG1 },
+    { "kernel32.dll", "GetFileAttributesA",  56u, WM_ARG1 },
 };
 #define WIN_SYM_COUNT (sizeof(win_syms) / sizeof(win_syms[0]))
 
@@ -139,6 +144,10 @@ static u8 *w_emit_stub(u8 *p, u32 nr, u8 mode)
         p = w_emit_mov(p, 6, 2);       /* rsi = rdx  (lpBuffer)   */
         p = w_emit_mov(p, 2, 8);       /* rdx = r8   (nBytes)     */
         p = w_emit_mov(p, 10, 9);      /* r10 = r9   (lpWritten)  */
+        break;
+    case WM_ARG2:
+        p = w_emit_mov(p, 7, 1);       /* rdi = rcx (lpFileName)  */
+        p = w_emit_mov(p, 6, 2);       /* rsi = rdx (lpFindData)  */
         break;
     case WM_ARG1:
     case WM_EXIT:

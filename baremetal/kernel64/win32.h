@@ -43,6 +43,7 @@ int win32_patch_imports(u64 *pml4, const u8 *src, u64 file_size);
 /* 给进程造一页 TEB + 一页 TLS 槽，布局按 x64 NT_TIB；返回 TEB 虚拟地址 */
 int win32_setup_teb(u64 *pml4, u32 pid, u32 tid, u64 *out_teb);
 
+void win32_find_reset(u32 pid);   /* 进程退出时回收 Find 句柄槽 */
 int win32_uread(u64 *pml4, u64 va, void *dst, u32 len);
 int win32_uwrite(u64 *pml4, u64 va, const void *src, u32 len);
 

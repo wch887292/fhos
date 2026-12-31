@@ -40,6 +40,15 @@ typedef unsigned long long size_t_f;
 #define SYS_FILE_SEEK     48u   /* (fd, off, whence) -> 新位置 / -1 */
 #define SYS_FILE_WRITEOUT 49u   /* (name, buf, len)  -> 写入字节数 / -1 */
 
+/* ---- Stage1.8.7：追加写 + 目录遍历 ---- */
+#define SYS_FILE_APPEND   50u   /* (name, buf, len)  -> 追加字节数 / -1 */
+#define SYS_FILE_SIZE     51u   /* (name)            -> 大小 / -1 */
+#define SYS_DIR_ENTRY     52u   /* (index, out)      -> 0 有 / 1 结束 / -1 错 */
+/* Win32 Find 一族（fhcrt 自己也走 stub 用的同一套系统调用） */
+#define SYS_W32_FINDFIRST 53u   /* (spec, finddata)  -> 句柄 / -1 */
+#define SYS_W32_FINDNEXT  54u   /* (handle, finddata)-> 1 有 / 0 结束 */
+#define SYS_W32_FINDCLOSE 55u   /* (handle)          -> 1 */
+
 #ifndef FHCRT_HOST_TEST
 static inline u64 fc_sys(u64 nr, u64 a, u64 b, u64 c)
 {
@@ -532,6 +541,9 @@ typedef struct {
     u8   raw[48];
     int  fd;        /* 读流：内核 fd；std 流：0/1/2；写流：-1（不占 fd） */
     int  wmode;
+    int  app;       /* 1 = 追加流（fclose 时走 SYS_FILE_APPEND） */
+    u32  wbase;     /* 追加流：原文件已有长度（ftell 基准） */
+    u32  nwritten;  /* 追加流：本次已写字节（缓冲内偏移） */
     u32  pos;
     u32  cap;
     u8  *buf;
@@ -564,20 +576,30 @@ static int fc_is_std(FFILE *f)
     return ((p - b) % 48u) == 0;
 }
 
+/* 写流缓冲：追加流的写入从 buffer 头部开始（buf 只装本次新增内容），
+ * 但对外 pos（ftell）要表现为"原大小 + 已写"。两者必须分开记，
+ * 否则第一次写就会落在 f->pos = 旧大小 之后，缓冲前半段是空洞。 */
 static void fc_fwrite_raw(FFILE *f, const void *p, u32 n)
 {
     const u8 *src = (const u8 *)p;
+    u32 off;
+
     if (!f || !f->buf) return;
+    off = f->app ? f->nwritten : f->pos;
+
     while (n) {
         u32 room;
-        if (f->pos >= f->cap) { f->err = 1; return; }        /* 超过缓冲上限 */
-        room = f->cap - f->pos;
+        if (off >= f->cap) { f->err = 1; return; }           /* 超过缓冲上限 */
+        room = f->cap - off;
         if (room > n) room = n;
-        m_copy(f->buf + f->pos, src, room);
-        f->pos += room;
-        src    += room;
-        n      -= room;
+        m_copy(f->buf + off, src, room);
+        off += room;
+        src += room;
+        n   -= room;
     }
+
+    if (f->app) { f->nwritten = off; f->pos = f->wbase + off; }
+    else        { f->pos = off; }
 }
 
 static void fc_emit(const char *s, size_t_f n)
@@ -640,6 +662,13 @@ FFILE *fopen(const char *name, const char *mode)
 
     if (w) {
         f->wmode = 1;
+        f->app = (mode[0] == 'a') ? 1 : 0;
+        if (f->app) {
+            /* ftell 从原文件末尾算起：先问内核旧大小（不存在按 0 算） */
+            u64 sz = fc_sys(SYS_FILE_SIZE, (u64)name, 0, 0);
+            f->wbase = (sz == (u64)-1) ? 0u : (u32)sz;
+            f->pos   = f->wbase;
+        }
         f->cap = 512u * 1024u;
         f->buf = (u8 *)fc_malloc(f->cap);
         if (!f->buf) { fc_free(f); return 0; }
@@ -658,9 +687,12 @@ int fclose(FFILE *f)
     if (fc_is_std(f)) return 0;
 
     if (f->wmode) {
-        if (f->pos) {
-            u64 r = fc_sys(SYS_FILE_WRITEOUT, (u64)f->name, (u64)f->buf, (u64)f->pos);
-            if (r != (u64)f->pos) err = 1;
+        u32 newlen = f->app ? f->nwritten : f->pos;
+        if (newlen) {
+            u64 r = f->app
+                  ? fc_sys(SYS_FILE_APPEND, (u64)f->name, (u64)f->buf, (u64)newlen)
+                  : fc_sys(SYS_FILE_WRITEOUT, (u64)f->name, (u64)f->buf, (u64)newlen);
+            if (r != (u64)newlen) err = 1;
         }
         if (f->buf) fc_free(f->buf);
     } else if (f->fd >= 0) {
@@ -727,7 +759,11 @@ int fseek(FFILE *f, long off, int whence)
     if (!f) return -1;
     if (fc_is_std(f)) return -1;
     if (f->wmode) {
-        if (whence == 0 && off == 0) { f->pos = 0; return 0; }
+        if (whence == 0 && off == 0) {
+            f->pos = f->app ? f->wbase : 0u;
+            f->nwritten = 0;
+            return 0;
+        }
         return -1;
     }
     {
@@ -771,9 +807,145 @@ char *fgets(char *s, int n, FFILE *f)
 }
 
 int remove(const char *name) { (void)name; return -1; }   /* 删除文件尚未实现 */
+
+/* ---- msvcrt: 目录遍历（Stage1.8.7） ----
+ * 内核只给"按序号取第 N 项"，游标放在用户态（DIR 里就一个 index），
+ * 内核这次调用结束没有任何状态要回收。
+ *
+ * 返回的 struct dirent 必须对齐 mingw 的 dirent.h：
+ *   long d_ino(4) / u16 d_reclen / u16 d_namlen / char d_name[260]  = 268 字节
+ * 所以这里不用自己的结构，直接按偏移填一块 268 字节的静态区。 */
+struct fdir_raw {
+    u32  attr;
+    u32  size;
+    char name[64];
+};
+
+typedef struct { u32 idx; } FDIR;
+
+void *opendir(const char *path)
+{
+    FDIR *d;
+    (void)path;                    /* 只支持根目录：路径参数忽略 */
+    d = (FDIR *)fc_malloc(sizeof(FDIR));
+    if (!d) return 0;
+    d->idx = 0;
+    return (void *)d;
+}
+
+void *readdir(void *dir)
+{
+    static u8 de[268];
+    struct fdir_raw r;
+    FDIR *d = (FDIR *)dir;
+    u64 rc;
+    u32 i;
+
+    if (!d) return 0;
+    m_set(&r, 0, sizeof(r));
+    rc = fc_sys(SYS_DIR_ENTRY, (u64)d->idx, (u64)(u64 *)&r, 0);
+    d->idx++;
+    if (rc != 0) return 0;
+
+    m_set(de, 0, sizeof(de));
+    *(u32 *)(de + 0) = 0;                   /* d_ino  */
+    *(u16 *)(de + 4) = 268;                 /* d_reclen */
+    for (i = 0; i < 259 && r.name[i]; i++) de[8 + i] = (u8)r.name[i];
+    *(u16 *)(de + 6) = (u16)i;              /* d_namlen */
+    return (void *)de;
+}
+
+int closedir(void *dir)
+{
+    if (dir) fc_free(dir);
+    return 0;
+}
+
+/* ---- msvcrt: _findfirst64 / _findnext64 / _findclose（Stage1.8.7） ----
+ * mingw 的 <dirent.h> 在动态链接模式下直接调这三个 msvcrt 函数，
+ * 所以 fhcrt 必须把 msvcrt 的 __finddata64_t 结构补齐：
+ *   unsigned attrib(4 + 4 pad) / time_create(8) / time_access(8) /
+ *   time_write(8) / __int64 size(8) / char name[260]   = 304 字节
+ * 数据来源就是内核的 Win32 Find 接口（WIN32_FIND_DATAA 也是同一个后端）。 */
+#define FINDDATA_SIZE 304
+
+static void fc_mkfinddata(u8 *out, const u8 *wfd)
+{
+    u64 size;
+    u32 i;
+
+    m_set(out, 0, FINDDATA_SIZE);
+    *(u32 *)(out + 0x00) = *(const u32 *)(wfd + 0x00);          /* attrib */
+    size = ((u64)*(const u32 *)(wfd + 0x20) << 32) |
+           (u64)*(const u32 *)(wfd + 0x24);                     /* 高/低 32 位 */
+    *(u64 *)(out + 0x20) = size;
+    for (i = 0; i < 259; i++) out[0x28 + i] = wfd[4 + i];
+    out[0x28 + 259] = 0;
+}
+
+long long _findfirst64(const char *spec, void *out)
+{
+    u8 wfd[0x140];
+    long long h;
+
+    if (!spec || !out) return -1;
+    m_set(wfd, 0, sizeof(wfd));
+    h = (long long)fc_sys(SYS_W32_FINDFIRST, (u64)spec, (u64)(u64 *)wfd, 0);
+    if (h < 0) return -1;
+    fc_mkfinddata((u8 *)out, wfd);
+    return h;
+}
+
+int _findnext64(long long handle, void *out)
+{
+    u8 wfd[0x140];
+    u64 r;
+
+    if (!out) return -1;
+    m_set(wfd, 0, sizeof(wfd));
+    r = fc_sys(SYS_W32_FINDNEXT, (u64)handle, (u64)(u64 *)wfd, 0);
+    if (r != 1) return -1;
+    fc_mkfinddata((u8 *)out, wfd);
+    return 0;
+}
+
+int _findclose(long long handle)
+{
+    fc_sys(SYS_W32_FINDCLOSE, (u64)handle, 0, 0);
+    return 0;
+}
+
+/* _fullpath：FhOS 只有根目录，"绝对化"就等于原样返回 */
+char *_fullpath(char *abs, const char *rel, size_t_f maxlen)
+{
+    u32 i = 0;
+    if (!rel) return 0;
+    if (!abs || maxlen == 0) return 0;
+    while (rel[i] && i + 1 < maxlen) { abs[i] = rel[i]; i++; }
+    abs[i] = 0;
+    return abs;
+}
 #else
 static void fc_emit(const char *s, size_t_f n) { fc_puts(s, n); }
 #endif /* !FHCRT_HOST_TEST */
+
+/* ---- msvcrt: 字符串（CRT 启动链要） ---- */
+char *strcpy(char *d, const char *s)
+{
+    char *p = d;
+    while (s && *s) *p++ = *s++;
+    *p = 0;
+    return d;
+}
+
+char *strncpy(char *d, const char *s, size_t_f n)
+{
+    size_t_f i = 0;
+    if (n == 0) return d;
+    while (s && s[i] && i + 1 < n) { d[i] = s[i]; i++; }
+    while (i < n) d[i++] = 0;
+    return d;
+}
 
 /* ---- msvcrt: 内存 ---- */
 void *malloc(size_t_f n)              { return fc_malloc(n); }

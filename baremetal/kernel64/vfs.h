@@ -35,11 +35,23 @@ int  fat32_mount(void);
 int  fat32_mounted(void);
 void fat32_list_root_console(void);   /* 控制台列根目录（诊断用） */
 u32  fat32_root_cluster(void);
+int  fat32_lookup(u32 dir_cluster, const char *name, struct vnode *out);
+u32  fat32_read(struct vnode *node, u64 offset, void *buf, u32 len);
 
 /* 写路径（Stage1.8.1）：新建或覆盖一个根目录文件并落盘
  * 返回 0 成功；<0 失败（-1 未挂载 / -2 空间不足 / -3 目录满 / -4 IO 错） */
 int  fat32_write_file(const char *name, const u8 *data, u32 len);
 int  fat32_write_file_console(const char *name, const char *text);
+
+/* Stage1.8.7：追加写（文件不存在等同新建；真追加到簇链尾部，不覆盖旧内容） */
+int  fat32_append_file(const char *name, const u8 *data, u32 len);
+
+/* Stage1.8.7：目录遍历。按序号取第 index 个有效条目
+ * 返回 0=找到 / 1=已到末尾 / -1=读盘出错。index 从 0 开始。 */
+int  fat32_dir_entry(u32 dir_cluster, u32 index, struct vnode *out);
+
+/* Stage1.8.7：8.3 名通配符匹配（大小写不敏感，支持 * 与 ?） */
+int  fat32_match(const char *pat, const char *name);
 
 /* VFS 接口：返回 fd 号，失败返回负数 */
 int  vfs_open(const char *path, u32 mode);
@@ -47,5 +59,6 @@ int  vfs_read(int fd, void *buf, u32 len);
 int  vfs_seek(int fd, u64 offset);
 int  vfs_close(int fd);
 u64  vfs_size(int fd);
+u64  vfs_tell(int fd);                     /* 当前偏移（fseek 用） */
 
 #endif

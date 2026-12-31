@@ -36,8 +36,17 @@
 #define SYS_FILE_OPEN     45   /* rdi=用户态文件名, rsi=mode(0 读/1 写) -> fd, 失败 -1 */
 #define SYS_FILE_CLOSE    46   /* rdi=fd -> 0 / -1 */
 #define SYS_FILE_READ     47   /* rdi=fd, rsi=用户缓冲, rdx=len -> 实际读到的字节数 */
-#define SYS_FILE_SEEK     48   /* rdi=fd, rsi=绝对偏移 -> 新的偏移 / -1 */
+#define SYS_FILE_SEEK     48   /* rdi=fd, rsi=偏移, rdx=whence(0 SET/1 CUR/2 END) -> 新偏移 / -1 */
 #define SYS_FILE_WRITEOUT 49   /* rdi=用户态文件名, rsi=用户缓冲, rdx=len -> 落盘字节数 */
+
+/* Stage1.8.7：追加写 + 目录遍历 + Win32 Find 一族 */
+#define SYS_FILE_APPEND   50   /* rdi=文件名, rsi=用户缓冲, rdx=len -> 追加字节数 / -1 */
+#define SYS_FILE_SIZE     51   /* rdi=文件名 -> 文件大小 / -1（不存在） */
+#define SYS_DIR_ENTRY     52   /* rdi=序号(从0起), rsi=用户 struct fdir_raw -> 0 找到/1 结束/-1 错 */
+#define SYS_W32_FINDFIRST 53   /* rdi=用户态模式串, rsi=用户 WIN32_FIND_DATAA -> 句柄 / -1 */
+#define SYS_W32_FINDNEXT  54   /* rdi=句柄, rsi=用户 WIN32_FIND_DATAA -> 1 有/0 结束/-1 错 */
+#define SYS_W32_FINDCLOSE 55   /* rdi=句柄 -> 1 */
+#define SYS_W32_GETFILEATTR 56 /* rdi=文件名 -> 属性(0x10 目录/0x20 文件) / -1 不存在 */
 
 void syscall_init(void);
 

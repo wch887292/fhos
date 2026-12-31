@@ -177,6 +177,7 @@ static void um_wait_and_reap(void)
         struct um_rec *r = &recs[i];
         klog("umsched: reap pid=%u '%s' cr3=0x%x",
              r->p->pid, r->p->name, (u32)(u64)r->p->pml4);
+        win32_find_reset(r->p->pid);             /* 回收该进程占的 Find 句柄槽 */
         paging_destroy_user_space(r->p->pml4);   /* 内含 PT 里所有 4KB 叶子页 */
         if (r->code_pa) pmm_free_2m((void *)r->code_pa);
         pmm_free_2m((void *)r->stack_pa);

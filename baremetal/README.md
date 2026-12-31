@@ -9,7 +9,7 @@
 构建产物 `build/fhos.img` 是裸磁盘镜像，`dd` 写入 U 盘即可在普通 PC 上从 BIOS 启动；同一份镜像也能在 QEMU(x86_64) 里跑。
 
 ```
-当前阶段（Stage1.8.6）：用户态文件 I/O 跑通——fopen/fprintf/fgets 真写盘、真读回
+当前阶段（Stage1.8.7）：目录遍历 + 真追加写——opendir/readdir 列真实文件，fopen("a") 续写不覆盖
 已具备：长模式内核 + 进程对象 + 调度 + SYSCALL/SYSRET 与 Nt* 路由 + PCI/AHCI(SATA DMA 读/写)
         + VFS/FAT32 读写（ls / cat / write 真读写真盘）+ 用户段/TSS + ring3 调用 + 每进程独立 PML4
         + 4 个 ring3 进程同队列轮转、切换时换 CR3 与 TSS.RSP0 + PE32+ 映像从 FAT32 装载后 ring3 执行
@@ -23,10 +23,13 @@
           mingw 默认基址 0x140000000 的程序不用任何 `-Wl` 参数，直接编、直接丢进卷、直接跑
         + 用户态文件 I/O：fopen/fclose/fread/fwrite/fseek/ftell/fgets/fputs 一族（写流内存攒、fclose 一次性落盘）
         + 自实现浮点格式化 %f/%e/%g（不依赖 libm），进 64 位前开 CR4.OSFXSR 让 SSE 可用
+        + 目录遍历：mingw `<dirent.h>` 的 opendir/readdir 真能用（补 msvcrt 的 _findfirst64 一族），
+          Win32 FindFirstFileA/FindNextFileA/FindClose/GetFileAttributesA 走同一后端
+        + 真追加写：fopen("a") 在簇链尾部续写（补链尾空隙 + 申请新簇 + 改目录项 size），不覆盖旧内容
         + 内核态 TCB 由调度器持有、命令等待循环每轮强制回内核页表并加看门狗（user→mp→heap→pe 连续跑不再卡死）
         + 2MB 块按 2MB 归还、内核栈整块（4 页）回收，消除分配记账错配
-        + GitHub Actions CI（每次 push 自动构建 + 232 项离线校验 + 产物 artifact）
-尚不包含：图形界面、SMP（后续阶段）；fhcrt 的写流单文件上限约 2MB，无目录遍历、无追加写
+        + GitHub Actions CI（每次 push 自动构建 + 247 项离线校验 + 产物 artifact）
+尚不包含：图形界面、SMP（后续阶段）；只支持根目录、8.3 短名，无子目录/长文件名/mkdir/unlink
 ```
 
 ## 分层架构
