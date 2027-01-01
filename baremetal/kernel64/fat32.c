@@ -500,7 +500,7 @@ static int dir_find_named_slot(u32 dir_cluster, const char *name,
     return 1;
 }
 
-int fat32_write_file(const char *name, const u8 *data, u32 len)
+int fat32_write_file_dir(u32 dir_cluster, const char *name, const u8 *data, u32 len)
 {
     u32 csize, need, first = 0, prev = 0, c;
     u32 slot_sec = 0, slot_off = 0, slot_cl = 0;
@@ -511,6 +511,7 @@ int fat32_write_file(const char *name, const u8 *data, u32 len)
 
     if (!vol.mounted) return -1;
     if (!name || !name[0]) return -1;
+    if (dir_cluster < 2 || dir_cluster >= FAT_EOC) dir_cluster = vol.root_cluster;
 
     csize = cluster_size_bytes();
     if (csize == 0) return -1;
@@ -518,9 +519,10 @@ int fat32_write_file(const char *name, const u8 *data, u32 len)
     if (need == 0) need = 1;
 
     /* 同名文件已存在：记下旧链，稍后回收；槽位也复用 */
-    if (fat32_lookup(vol.root_cluster, name, &old) == 0) {
+    if (fat32_lookup(dir_cluster, name, &old) == 0) {
+        if (old.type == VNODE_DIR) return -6;
         have_old = 1;
-        if (dir_find_named_slot(vol.root_cluster, name, &slot_sec, &slot_off) == 0)
+        if (dir_find_named_slot(dir_cluster, name, &slot_sec, &slot_off) == 0)
             slot_cl = slot_sec;                 /* 标记已定位到槽位 */
     }
 
@@ -553,7 +555,7 @@ int fat32_write_file(const char *name, const u8 *data, u32 len)
 
     /* 3) 目录项：有旧槽位就原地改，没有就找空槽 */
     if (!slot_cl) {
-        if (dir_find_free_slot(vol.root_cluster, &slot_cl, &slot_sec, &slot_off) != 0)
+        if (dir_find_free_slot(dir_cluster, &slot_cl, &slot_sec, &slot_off) != 0)
             return -3;
     }
     if (blk_read(slot_sec, secbuf, 1) != 0) return -4;
@@ -567,6 +569,16 @@ int fat32_write_file(const char *name, const u8 *data, u32 len)
     /* 5) 刷缓存：不刷的话断电/重启可能读不到 */
     blk_flush();
     return 0;
+}
+
+int fat32_append_file(const char *name, const u8 *data, u32 len)
+{
+    return fat32_append_file_dir(vol.root_cluster, name, data, len);
+}
+
+int fat32_write_file(const char *name, const u8 *data, u32 len)
+{
+    return fat32_write_file_dir(vol.root_cluster, name, data, len);
 }
 
 /* 控制台用：把一段文本写进根目录文件，然后立刻回读校验 */
@@ -662,7 +674,7 @@ int fat32_dir_entry(u32 dir_cluster, u32 index, struct vnode *out)
     return 1;
 }
 
-int fat32_append_file(const char *name, const u8 *data, u32 len)
+int fat32_append_file_dir(u32 dir_cluster, const char *name, const u8 *data, u32 len)
 {
     struct vnode old;
     u32 csize, old_size, need, have = 0, c, last = 0, off, guard = 0;
@@ -671,11 +683,12 @@ int fat32_append_file(const char *name, const u8 *data, u32 len)
 
     if (!vol.mounted) return -1;
     if (!name || !name[0]) return -1;
+    if (dir_cluster < 2 || dir_cluster >= FAT_EOC) dir_cluster = vol.root_cluster;
     if (len == 0) return 0;
 
     /* 文件不存在：等同新建（语义与 Win32 "a" 一致） */
-    if (fat32_lookup(vol.root_cluster, name, &old) != 0)
-        return fat32_write_file(name, data, len);
+    if (fat32_lookup(dir_cluster, name, &old) != 0)
+        return fat32_write_file_dir(dir_cluster, name, data, len);
     if (old.type != VNODE_FILE) return -6;
 
     csize    = cluster_size_bytes();
@@ -693,7 +706,7 @@ int fat32_append_file(const char *name, const u8 *data, u32 len)
     if (last == 0) return -7;
     if (old_size > have * csize) return -8;
     if (have == 0) {                       /* 空文件但目录项里没簇号：走覆盖写重建 */
-        return fat32_write_file(name, data, len);
+        return fat32_write_file_dir(dir_cluster, name, data, len);
     }
 
     /* 补足簇链：新簇清零后挂到尾簇后面，再接 EOC */
@@ -731,12 +744,332 @@ int fat32_append_file(const char *name, const u8 *data, u32 len)
     }
 
     /* 目录项大小 = old + len（原地改，其余字段不动） */
-    if (dir_find_named_slot(vol.root_cluster, name, &slot_sec, &slot_off) != 0)
+    if (dir_find_named_slot(dir_cluster, name, &slot_sec, &slot_off) != 0)
         return -3;
     if (blk_read(slot_sec, secbuf, 1) != 0) return -4;
     wr32(secbuf + slot_off + 0x1C, old_size + len);
     if (blk_write(slot_sec, secbuf, 1) != 0) return -4;
 
+    blk_flush();
+    return 0;
+}
+
+/* ============================================================
+ * Stage2.0：命名空间变更操作
+ *   unlink / rmdir / mkdir / rename / truncate
+ *
+ * 共同原则：
+ *   - 所有操作按"目录簇 + 8.3 名"定位，不再写死根目录；
+ *   - 先改数据/FAT，最后改目录项，再 blk_flush；
+ *   - 不支持长文件名（LFN），中文名会被 fat32_valid_83 拒绝，
+ *     绝不静默写成乱码目录项。
+ * ============================================================ */
+
+#define FAT_ATTR_DIR 0x10
+
+/* 校验 8.3 短名：主名 1..8、扩展名 0..3、至多一个点、合法字符集。
+ * 返回 1=合法，0=非法。 */
+int fat32_valid_83(const char *name)
+{
+    const char *dot = NULL;
+    int main_len = 0, ext_len = 0, seen_dot = 0;
+    u32 i;
+
+    if (!name || !name[0]) return 0;
+
+    for (i = 0; name[i]; i++) {
+        char ch = name[i];
+        if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+        if (ch == '.') {
+            if (seen_dot) return 0;          /* 多个点 */
+            seen_dot = 1;
+            dot = name + i;
+            continue;
+        }
+        /* 大写字母 / 数字 / FAT 允许的符号 */
+        int ok = (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+                 ch == '!' || ch == '#' || ch == '$' || ch == '%' ||
+                 ch == '&' || ch == '\'' || ch == '(' || ch == ')' ||
+                 ch == '-' || ch == '@' || ch == '^' || ch == '_' ||
+                 ch == '`' || ch == '{' || ch == '}' || ch == '~';
+        if (!ok) return 0;
+        if (seen_dot) ext_len++;
+        else          main_len++;
+    }
+
+    if (main_len < 1 || main_len > 8) return 0;
+    if (seen_dot) {
+        if (dot == name) return 0;           /* 点不能在最前（. 与 .. 由内核自己写） */
+        if (ext_len < 1 || ext_len > 3) return 0;
+    }
+    return 1;
+}
+
+/* 只写目录项前 11 字节的 8.3 名字段（大写、空格补齐），其余字段保留。 */
+static void put_short_name(u8 *e, const char *name)
+{
+    u32 i, n = (u32)strlen(name);
+    u32 dot = n;
+
+    for (i = 0; i < n; i++)
+        if (name[i] == '.') { dot = i; break; }
+
+    for (i = 0; i < 8; i++) {
+        char ch = (i < dot) ? name[i] : ' ';
+        if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+        e[i] = (u8)ch;
+    }
+    for (i = 0; i < 3; i++) {
+        char ch = ' ';
+        if (dot < n && dot + 1 + i < n) ch = name[dot + 1 + i];
+        if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+        e[8 + i] = (u8)ch;
+    }
+}
+
+/* 构造一个完整目录项（可指定属性；. / .. 的原始名直接传 ".          "） */
+static void make_entry_attr(u8 *e, const char *raw_or_name, u32 cluster,
+                            u32 size, u8 attr, int raw_name)
+{
+    memset(e, 0, 32);
+    if (raw_name)
+        memcpy(e, raw_or_name, 11);
+    else
+        put_short_name(e, raw_or_name);
+    e[0x0B] = attr;
+    e[0x14] = (u8)((cluster >> 16) & 0xFF);
+    e[0x15] = (u8)((cluster >> 24) & 0xFF);
+    e[0x1A] = (u8)(cluster & 0xFF);
+    e[0x1B] = (u8)((cluster >> 8) & 0xFF);
+    wr32(e + 0x1C, size);
+}
+
+/* 删除普通文件：释放整条簇链 + 目录项标记 0xE5。
+ * 目录必须走 fat32_rmdir_dir，避免把目录当文件删出孤儿簇。 */
+int fat32_unlink_dir(u32 dir_cluster, const char *name)
+{
+    struct vnode node;
+    u32 sec = 0, off = 0;
+    u8 buf[512];
+
+    if (!vol.mounted) return -1;
+    if (fat32_lookup(dir_cluster, name, &node) != 0) return -3;
+    if (node.type == VNODE_DIR) return -6;
+    if (dir_find_named_slot(dir_cluster, name, &sec, &off) != 0) return -3;
+
+    if (node.start_cluster >= 2) free_chain(node.start_cluster);
+
+    if (blk_read(sec, buf, 1) != 0) return -4;
+    buf[off] = 0xE5;                         /* FAT 删除标记 */
+    if (blk_write(sec, buf, 1) != 0) return -4;
+    blk_flush();
+    return 0;
+}
+
+/* 目录是否为空：除 "." / ".." 外没有任何有效条目。
+ * 返回 1=空，0=非空，<0=IO 错。 */
+static int dir_is_empty(u32 dir_cluster)
+{
+    struct vnode e;
+    u32 i = 0;
+
+    for (;;) {
+        int r = fat32_dir_entry(dir_cluster, i++, &e);
+        if (r == 1) break;                   /* 到目录尾 */
+        if (r < 0) return -1;
+        if (strcmp(e.name, ".") == 0 || strcmp(e.name, "..") == 0) continue;
+        return 0;
+    }
+    return 1;
+}
+
+int fat32_rmdir_dir(u32 parent_cluster, const char *name)
+{
+    struct vnode node;
+    u32 sec = 0, off = 0;
+    u8 buf[512];
+    int empty;
+
+    if (!vol.mounted) return -1;
+    if (parent_cluster == vol.root_cluster &&
+        (strcmp(name, ".") == 0 || strcmp(name, "..") == 0))
+        return -5;                           /* 不允许删根 */
+
+    if (fat32_lookup(parent_cluster, name, &node) != 0) return -3;
+    if (node.type != VNODE_DIR) return -6;
+
+    empty = dir_is_empty(node.start_cluster);
+    if (empty < 0) return -4;
+    if (empty == 0) return -10;              /* 目录非空（独立于 truncate 的 -8） */
+
+    /* 目录簇链（含 . 与 .. 所在簇）整体回收 */
+    if (node.start_cluster >= 2) free_chain(node.start_cluster);
+
+    if (dir_find_named_slot(parent_cluster, name, &sec, &off) != 0) return -3;
+    if (blk_read(sec, buf, 1) != 0) return -4;
+    buf[off] = 0xE5;
+    if (blk_write(sec, buf, 1) != 0) return -4;
+    blk_flush();
+    return 0;
+}
+
+int fat32_mkdir_dir(u32 parent_cluster, const char *name)
+{
+    u32 c, slot_cl = 0, slot_sec = 0, slot_off = 0;
+    u8 sec[512];
+
+    if (!vol.mounted) return -1;
+    if (parent_cluster < 2 || parent_cluster >= FAT_EOC)
+        parent_cluster = vol.root_cluster;
+    if (!fat32_valid_83(name)) return -5;
+    {
+        struct vnode exists;
+        if (fat32_lookup(parent_cluster, name, &exists) == 0) return -4;
+    }
+
+    c = fat_find_free();
+    if (c == 0) return -2;
+    /* 关键：先把目录簇在 FAT 里标记为链尾并同步两份 FAT。
+     * 否则该簇 FAT 项仍是 0（空闲），下一次分配数据簇会再次选中它，
+     * 文件数据就会覆盖本目录的 "."/".." 项（Stage2.0 自测曾踩中）。 */
+    if (fat_set_entry(c, FAT_EOC) != 0) return -4;
+    if (zero_cluster(c) != 0) return -4;
+
+    /* 新目录第一个扇区："." 指向自己，".." 指向父目录
+     * （父为根时按 FAT 规范 .. 的簇号字段填 0）。 */
+    memset(sec, 0, sizeof(sec));
+    make_entry_attr(sec + 0, ".          ", c, 0, FAT_ATTR_DIR, 1);
+    make_entry_attr(sec + 32, "..         ",
+                    parent_cluster == vol.root_cluster ? 0 : parent_cluster,
+                    0, FAT_ATTR_DIR, 1);
+    if (blk_write(cluster_to_sector(c), sec, 1) != 0) return -4;
+
+    if (dir_find_free_slot(parent_cluster, &slot_cl, &slot_sec, &slot_off) != 0)
+        return -3;
+    if (blk_read(slot_sec, sec, 1) != 0) return -4;
+    make_entry_attr(sec + slot_off, name, c, 0, FAT_ATTR_DIR, 0);
+    if (blk_write(slot_sec, sec, 1) != 0) return -4;
+
+    blk_flush();
+    return 0;
+}
+
+/* 改名 / 同卷移动。
+ * 同目录：只改目录项前 11 字节，簇链与其它时间戳字段原样保留。
+ * 跨目录：把旧目录项整体搬到目标目录空槽（仅支持文件；
+ *         目录跨目录移动需要同步改写其内部 ".."，本阶段明确拒绝）。 */
+int fat32_rename_dir(u32 old_dir, const char *oldname,
+                     u32 new_dir, const char *newname)
+{
+    struct vnode node;
+    u32 old_sec = 0, old_off = 0, new_cl = 0, new_sec = 0, new_off = 0;
+    u8 buf[512];
+
+    if (!vol.mounted) return -1;
+    if (!fat32_valid_83(newname)) return -5;
+    if (fat32_lookup(old_dir, oldname, &node) != 0) return -3;
+    {
+        struct vnode target;
+        if (fat32_lookup(new_dir, newname, &target) == 0) return -4;
+    }
+
+    if (old_dir == new_dir) {
+        if (dir_find_named_slot(old_dir, oldname, &old_sec, &old_off) != 0)
+            return -3;
+        if (blk_read(old_sec, buf, 1) != 0) return -4;
+        put_short_name(buf + old_off, newname);
+        if (blk_write(old_sec, buf, 1) != 0) return -4;
+        blk_flush();
+        return 0;
+    }
+
+    /* 跨目录 */
+    if (node.type == VNODE_DIR) return -5;  /* 见函数头说明：本阶段不搬目录 */
+
+    if (dir_find_named_slot(old_dir, oldname, &old_sec, &old_off) != 0) return -3;
+    if (blk_read(old_sec, buf, 1) != 0) return -4;
+
+    if (dir_find_free_slot(new_dir, &new_cl, &new_sec, &new_off) != 0) return -3;
+    {
+        u8 entry[32];
+        memcpy(entry, buf + old_off, 32);
+        put_short_name(entry, newname);
+
+        /* 先在新目录落盘，再删旧项：崩溃时最多留下两份同名项，
+         * 不会出现"簇链丢失且无目录指向"的更糟情况。 */
+        {
+            u8 nb[512];
+            if (blk_read(new_sec, nb, 1) != 0) return -4;
+            memcpy(nb + new_off, entry, 32);
+            if (blk_write(new_sec, nb, 1) != 0) return -4;
+        }
+
+        buf[old_off] = 0xE5;
+        if (blk_write(old_sec, buf, 1) != 0) return -4;
+    }
+    blk_flush();
+    return 0;
+}
+
+/* 截断 / 扩展文件。
+ * newsize < 旧大小：释放截断点之后的簇，保留簇内尾部字节（对读不可见）。
+ * newsize > 旧大小：补零扩展（走追加写，簇链与目录大小都由它维护）。 */
+int fat32_truncate_dir(u32 dir_cluster, const char *name, u64 newsize)
+{
+    struct vnode node;
+    u32 csize, old_size, keep, c, next, sec = 0, off = 0;
+    u8 buf[512];
+    static const u8 zeros[512] = {0};
+
+    if (!vol.mounted) return -1;
+    if (newsize > 0xFFFFFFFFull) return -9;
+    if (fat32_lookup(dir_cluster, name, &node) != 0) return -3;
+    if (node.type != VNODE_FILE) return -6;
+
+    old_size = (u32)node.size;
+    if (newsize == old_size) return 0;
+
+    if (newsize > old_size) {
+        u32 delta = (u32)(newsize - old_size);
+        while (delta) {
+            u32 chunk = delta > sizeof(zeros) ? (u32)sizeof(zeros) : delta;
+            int rc = fat32_append_file_dir(dir_cluster, name, zeros, chunk);
+            if (rc != 0) return rc;
+            delta -= chunk;
+        }
+        return 0;
+    }
+
+    /* 缩容 */
+    csize = cluster_size_bytes();
+    if (newsize == 0 || node.start_cluster < 2) {
+        if (node.start_cluster >= 2) free_chain(node.start_cluster);
+        if (dir_find_named_slot(dir_cluster, name, &sec, &off) != 0) return -3;
+        if (blk_read(sec, buf, 1) != 0) return -4;
+        wr32(buf + off + 0x1C, 0);
+        buf[off + 0x14] = buf[off + 0x15] = 0;
+        buf[off + 0x1A] = buf[off + 0x1B] = 0;
+        if (blk_write(sec, buf, 1) != 0) return -4;
+        blk_flush();
+        return 0;
+    }
+
+    /* 保留 ceil(newsize/csize) 个簇；若恰好簇边界，最后保留簇是前一簇，
+     * 从第 floor(newsize/csize) 个簇开始释放。 */
+    keep = (u32)((newsize + csize - 1) / csize);   /* 保留簇数 */
+    c = node.start_cluster;
+    for (u32 k = 1; k < keep && c >= 2 && c < FAT_EOC; k++)
+        c = fat_next_cluster(c);
+    if (c < 2 || c >= FAT_EOC) return -7;
+
+    next = fat_next_cluster(c);
+    if (fat_set_entry(c, FAT_EOC) != 0) return -4;
+    if (next >= 2 && next < FAT_EOC) free_chain(next);
+
+    if (dir_find_named_slot(dir_cluster, name, &sec, &off) != 0) return -3;
+    if (blk_read(sec, buf, 1) != 0) return -4;
+    wr32(buf + off + 0x1C, (u32)newsize);
+    if (blk_write(sec, buf, 1) != 0) return -4;
     blk_flush();
     return 0;
 }

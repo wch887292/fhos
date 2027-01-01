@@ -1187,6 +1187,93 @@ def check_win32_file_api(base):
           "W32FILE.EXE" in mk and "w32-persist-test:" in mk and
           "winfile_demo.c" in mk and '"win32"' in pt and
           "W32_WRITE_OK" in pt)
+def check_stage20(base):
+    """Stage2.0：多级路径 + 目录/删除/改名/截断 + fd 占用 + 错误码分级"""
+    fsh = _src(base, "kernel64/fs.h")
+    fsp = _src(base, "kernel64/fs_path.c")
+    fc = _src(base, "kernel64/fat32.c")
+    vc = _src(base, "kernel64/vfs.c")
+    vh = _src(base, "kernel64/vfs.h")
+    km = _src(base, "kernel64/kmain64.c")
+    cc = _src(base, "kernel64/console.c")
+    mk = open(os.path.join(base, "Makefile"), encoding="utf-8").read()
+    qf = open(os.path.join(base, "tools/qfs.py"), encoding="utf-8").read()
+
+    check("S2.0 统一错误码覆盖不存在/存在/非目录/非空/占用/名非法/空间/IO",
+          all(t in fsh for t in ["FS_ERR_NOENT", "FS_ERR_EXIST", "FS_ERR_NOTDIR",
+                                 "FS_ERR_NOTEMPTY", "FS_ERR_BUSY", "FS_ERR_NAMELEN",
+                                 "FS_ERR_NOSPC", "FS_ERR_IO", "FS_ERR_NOFILESYS"]))
+    check("S2.0 路径层接口齐备（split/resolve/chdir/stat + 六类变更）",
+          all(t in fsh for t in ["fs_split", "fs_resolve", "fs_chdir", "fs_stat",
+                                 "fs_mkdir", "fs_rmdir", "fs_unlink", "fs_rename",
+                                 "fs_truncate", "fs_write", "fs_append",
+                                 "fs_list_console", "fs_init"]))
+    check("S2.0 支持绝对/相对路径与 . / .. 分量",
+          "path[0] == '/' || path[0] == '\\\\'" in fsp and
+          'strcmp(comp, ".") == 0' in fsp and
+          'strcmp(comp, "..") == 0' in fsp and
+          'fat32_lookup(cluster, "..", &dd)' in fsp)
+    check("S2.0 中间段必须是目录，尾段允许不存在（创建场景）",
+          "if (d.type != VNODE_DIR) return FS_ERR_NOTDIR;" in fsp and
+          "最后一段不要求存在" in fsh)
+    check("S2.0 维护 cwd 簇号与可显示路径（词法规范化）",
+          "cwd_cluster" in fsp and "normalize_cwd" in fsp and
+          "fs_cwd_path" in fsp)
+    check("S2.0 删除/改名/截断/覆盖前检查 fd 占用",
+          fsp.count("vfs_name_busy(") >= 5 and
+          "int vfs_name_busy" in vc and
+          "fat32_match(name, fd_table[i].node->name)" in vc)
+    check("S2.0 vfs_open 改走 fs_resolve，不再写死根目录",
+          "fs_resolve(path, &resolved)" in vc and
+          "fat32_lookup(fat32_root_cluster(), path" not in vc)
+
+    check("S2.0 FAT 层 8.3 名校验，拒绝长名/非法字符",
+          "int fat32_valid_83" in fc and "return 0;" in fc)
+    check("S2.0 mkdir 写 . 与 .. 目录项且父簇号正确",
+          '".          "' in fc and '"..         "' in fc and
+          "FAT_ATTR_DIR" in fc)
+    check("S2.0 mkdir 先把新目录簇挂入 FAT 链（防簇被重复分配的回归）",
+          "c = fat_find_free();" in fc and
+          "fat_set_entry(c, FAT_EOC)" in fc and
+          "zero_cluster(c)" in fc)
+    check("S2.0 unlink 释放簇链并打 0xE5 删除标记",
+          "int fat32_unlink_dir" in fc and "free_chain(node.start_cluster)" in fc)
+    check("S2.0 rmdir 仅允许空目录并回收目录簇",
+          "int fat32_rmdir_dir" in fc and "dir_is_empty" in fc and
+          "return -10;" in fc)
+    check("S2.0 rename 同目录只改 11 字节名，跨目录搬目录项",
+          "int fat32_rename_dir" in fc and "put_short_name" in fc and
+          "dir_find_free_slot(new_dir" in fc)
+    check("S2.0 truncate 缩容释放尾部簇并回写大小，扩容补零",
+          "int fat32_truncate_dir" in fc and
+          "wr32(buf + off + 0x1C, (u32)newsize)" in fc and
+          "free_chain(next)" in fc and
+          "fat32_append_file_dir(dir_cluster, name, zeros, chunk)" in fc)
+    check("S2.0 写/追加参数化到任意目录簇，旧根目录 API 保留包装",
+          "fat32_write_file_dir(u32 dir_cluster" in fc and
+          "fat32_append_file_dir(u32 dir_cluster" in fc and
+          "return fat32_write_file_dir(vol.root_cluster" in fc and
+          "return fat32_append_file_dir(vol.root_cluster" in fc)
+    check("S2.0 非空目录错误码独立映射为 NOTEMPTY",
+          "case -10: return FS_ERR_NOTEMPTY;" in fsp)
+    check("S2.0 错误码翻译成可观察英文行（不静默失败）",
+          "fs_strerror" in fsp and '"directory not empty"' in fsp and
+          '"file is open (fd busy)"' in fsp)
+
+    check("S2.0 控制台新增 mkdir/rmdir/del/ren/cd/pwd/trunc/add 命令",
+          all(t in km for t in ['"mkdir "', '"rmdir "', '"del "', '"ren "',
+                                '"cd "', '"pwd"', '"trunc "', '"add "']))
+    check("S2.0 ls/cat/write 支持路径参数，挂载后 fs_init 复位 cwd",
+          "fs_list_console(path)" in km and "vfs_open(path, VFS_READ)" in km and
+          "fs_write(path" in km and "fs_append(path" in km and "fs_init();" in km)
+    check("S2.0 控制台输出镜像 COM1，支撑无头自动化",
+          "serial_putc(c)" in cc and "if (c == '\\n') serial_putc('\\r');" in cc)
+
+    check("S2.0 构建纳入 fs_path.c 且 vfs 头导出占用检查",
+          "kernel64/fs_path.c" in mk and "vfs_name_busy" in vh)
+    check("S2.0 提供两轮启动 QEMU 文件系统自动化（含重启持久化）",
+          "ROUND1" in qf and "ROUND2" in qf and "persistence after reboot" in qf
+          and "trunc BIG.TXT 5" in qf and "rmdir DIR2" in qf)
 
 
 def main():
@@ -1213,6 +1300,10 @@ def main():
         "sched_set_enabled", "syscall_set_kernel_stack",
         "pci_find_vga", "gfx_init", "gfx_fill_rect", "gfx_text",
         "sys_gdi_reset",
+        "fs_split", "fs_resolve", "fs_chdir", "fs_mkdir", "fs_unlink",
+        "fs_rmdir", "fs_rename", "fs_truncate", "fs_write", "fs_append",
+        "fat32_mkdir_dir", "fat32_unlink_dir", "fat32_rmdir_dir",
+        "fat32_rename_dir", "fat32_truncate_dir",
     ], "kernel64")
     check_image(os.path.join(base, "build/fhos.img"))
     check_protocol()
@@ -1230,10 +1321,11 @@ def main():
     check_persist_roundtrip(base)
     check_pe_user_write(base)
     check_win32_file_api(base)
+    check_stage20(base)
     check_hosttests(base)
 
     print("=" * 62)
-    print("Fhzfhos Stage1.9 验证（桌面/鼠标/键盘事件/状态面板；含历史阶段回归）")
+    print("Fhzfhos Stage2.0 验证（多级路径/目录操作/删除改名截断/fd占用；含历史回归）")
     print("=" * 62)
     passed = 0
     for name, ok, detail in results:

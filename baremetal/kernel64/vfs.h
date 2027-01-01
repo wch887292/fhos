@@ -46,6 +46,19 @@ int  fat32_write_file_console(const char *name, const char *text);
 /* Stage1.8.7：追加写（文件不存在等同新建；真追加到簇链尾部，不覆盖旧内容） */
 int  fat32_append_file(const char *name, const u8 *data, u32 len);
 
+/* Stage2.0：按目录簇操作的写接口与命名空间变更 */
+int  fat32_write_file_dir(u32 dir_cluster, const char *name,
+                          const u8 *data, u32 len);
+int  fat32_append_file_dir(u32 dir_cluster, const char *name,
+                           const u8 *data, u32 len);
+int  fat32_valid_83(const char *name);
+int  fat32_unlink_dir(u32 dir_cluster, const char *name);
+int  fat32_rmdir_dir(u32 parent_cluster, const char *name);
+int  fat32_mkdir_dir(u32 parent_cluster, const char *name);
+int  fat32_rename_dir(u32 old_dir, const char *oldname,
+                      u32 new_dir, const char *newname);
+int  fat32_truncate_dir(u32 dir_cluster, const char *name, u64 newsize);
+
 /* Stage1.8.7：目录遍历。按序号取第 index 个有效条目
  * 返回 0=找到 / 1=已到末尾 / -1=读盘出错。index 从 0 开始。 */
 int  fat32_dir_entry(u32 dir_cluster, u32 index, struct vnode *out);
@@ -60,5 +73,8 @@ int  vfs_seek(int fd, u64 offset);
 int  vfs_close(int fd);
 u64  vfs_size(int fd);
 u64  vfs_tell(int fd);                     /* 当前偏移（fseek 用） */
+
+/* Stage2.0：目录下该名字是否仍被打开的 fd 占用 */
+int  vfs_name_busy(u32 dir_cluster, const char *name);
 
 #endif

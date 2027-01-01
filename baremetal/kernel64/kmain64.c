@@ -7,6 +7,7 @@
 #include "gfx.h"
 #include "wm.h"
 #include "mouse.h"
+#include "fs.h"
 
 /* ============================================================
  * Fhzfhos kernel64 主流程
@@ -40,9 +41,9 @@ void klog(const char *fmt, ...)
     n = kvsprintf(buf, (int)sizeof(buf), fmt, ap);
     va_end(ap);
 
+    /* console_printf 已在 Stage2.0 底层镜像到 COM1，无需再 serial_puts，
+     * 否则串口每行日志会出现两次。 */
     console_printf("%s\n", buf);
-    serial_puts(buf);
-    serial_puts("\r\n");
     if (n > 0) {
         fhrpc_log(buf);
         wm_log_line(buf);       /* Stage1.9：图形日志面板 */
@@ -59,18 +60,18 @@ static void print_banner(void)
     console_set_color(0x0F, 0x00);
 }
 
-/* 列出根目录（VFS + FAT32 + 块层全链路验证） */
-static void do_ls(void)
+/* 列目录（Stage2.0：可带路径，缺省列当前工作目录） */
+static void do_ls(const char *path)
 {
     if (!fat32_mounted()) {
         console_printf("ls: no filesystem mounted\n");
         return;
     }
-    fat32_list_root_console();
+    fs_list_console(path);
 }
 
-/* 读一个文件并打印（覆盖 AHCI 读扇区 -> FAT32 簇链 -> VFS 缓冲） */
-static void do_cat(const char *name)
+/* 读一个文件并打印（覆盖 AHCI 读扇区 -> FAT32 簇链 -> VFS/fs 路径解析） */
+static void do_cat(const char *path)
 {
     char buf[256];
     int fd, n, total = 0;
@@ -79,12 +80,13 @@ static void do_cat(const char *name)
         console_printf("cat: no filesystem mounted\n");
         return;
     }
-    fd = vfs_open(name, VFS_READ);
+    fd = vfs_open(path, VFS_READ);
     if (fd < 0) {
-        console_printf("cat: %s not found\n", name);
+        console_printf("cat: %s: %s\n", path,
+                       fd == -2 ? "is a directory" : fs_strerror(FS_ERR_NOENT));
         return;
     }
-    console_printf("--- %s (%u bytes) ---\n", name, (u32)vfs_size(fd));
+    console_printf("--- %s (%u bytes) ---\n", path, (u32)vfs_size(fd));
     while ((n = vfs_read(fd, buf, sizeof(buf) - 1)) > 0) {
         buf[n] = 0;
         console_puts(buf);
@@ -96,6 +98,25 @@ static void do_cat(const char *name)
     console_puts("\n--- EOF ---\n");
 }
 
+/* 从命令行提取一个 token（跳过前导空格，读到空格为止）。
+ * 返回指向 token 之后位置的指针（可能指向空格或结尾），token 以 0 结尾。 */
+static const char *extract_token(const char *p, char *out, u32 outsz)
+{
+    u32 i = 0;
+    while (*p == ' ') p++;
+    while (*p && *p != ' ' && i + 1 < outsz)
+        out[i++] = *p++;
+    out[i] = 0;
+    return p;
+}
+
+/* 统一打印 fs_* 失败原因 */
+static void fs_fail(const char *verb, const char *path, int rc)
+{
+    console_printf("%s %s: %s (rc=%d)\n", verb, path ? path : "",
+                   fs_strerror(rc), rc);
+}
+
 static void do_command(const char *cmd)
 {
     if (strcmp(cmd, "help") == 0) {
@@ -104,9 +125,13 @@ static void do_command(const char *cmd)
         console_puts("  mp    - 4 concurrent ring3 processes, scheduler switches CR3\n");
         console_puts("  pe [NAME] - load a PE32+ image from FAT32 (default EXEC.EXE), run at ring3\n");
         console_puts("  heap  - ring3 walks whole 32MB heap, pages faulted in on demand\n");
-        console_puts("  ls    - list root directory of the mounted FAT32 volume\n");
-        console_puts("  write <NAME> <TEXT> - create/overwrite a file, flushed to disk\n");
-        console_puts("  cat <NAME> - dump a file from the mounted volume\n");
+        console_puts("  ls [PATH] - list a directory (default: cwd)\n");
+        console_puts("  cd PATH / pwd - change/print working directory\n");
+        console_puts("  mkdir PATH / rmdir PATH - create/remove a directory\n");
+        console_puts("  del PATH - delete a file; ren OLD NEW - rename/move\n");
+        console_puts("  write PATH TEXT - overwrite; add PATH TEXT - append\n");
+        console_puts("  trunc PATH SIZE - shrink/grow a file to SIZE bytes\n");
+        console_puts("  cat PATH - dump a file (subdirectories supported)\n");
         console_puts("  gfx   - switch to linear framebuffer and draw test screen\n");
         console_puts("  desk  - enter Stage1.9 desktop (windows + mouse + keyboard events)\n");
         console_puts("  wm    - print window-manager counters\n");
@@ -123,23 +148,108 @@ static void do_command(const char *cmd)
         console_puts("starting concurrent ring3 processes...\n");
         rc = umsched_demo();
         if (rc != 0) console_printf("umsched_demo failed: %d\n", rc);
-    } else if (strncmp(cmd, "write ", 6) == 0) {
-        /* write <NAME> <TEXT...>：新建或覆盖根目录文件并落盘 */
-        char fname[16];
-        u32 i = 0;
-        const char *rest = cmd + 6;
-        const char *p = rest;
+    } else if (strncmp(cmd, "write ", 6) == 0 ||
+               strncmp(cmd, "add ", 4) == 0) {
+        /* write/add <PATH> <TEXT...>：覆盖写或真追加，支持子目录路径 */
+        int append_mode = (cmd[0] == 'a');
+        char path[48];
+        const char *p;
+        int rc;
 
         if (!fat32_mounted()) { console_puts("write: no filesystem mounted\n"); return; }
-        while (*p && *p != ' ' && i < sizeof(fname) - 1) {
-            char ch = *p++;
-            if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
-            fname[i++] = ch;
-        }
-        fname[i] = 0;
+        p = extract_token(cmd + (append_mode ? 4 : 6), path, sizeof(path));
         while (*p == ' ') p++;
-        if (i == 0) { console_puts("usage: write <NAME> <TEXT>\n"); return; }
-        fat32_write_file_console(fname, p);
+        if (path[0] == 0 || *p == 0) {
+            console_puts(append_mode ? "usage: add <PATH> <TEXT>\n"
+                                     : "usage: write <PATH> <TEXT>\n");
+            return;
+        }
+        rc = append_mode ? fs_append(path, (const u8 *)p, (u32)strlen(p))
+                         : fs_write(path, (const u8 *)p, (u32)strlen(p));
+        if (rc != FS_OK)
+            fs_fail(append_mode ? "add" : "write", path, rc);
+        else
+            console_printf("%s: %u bytes -> %s\n",
+                            append_mode ? "appended" : "wrote",
+                            (u32)strlen(p), path);
+    } else if (strncmp(cmd, "mkdir ", 6) == 0 ||
+               strncmp(cmd, "md ", 3) == 0) {
+        char path[48];
+        const char *arg = (cmd[1] == 'd' && cmd[2] == ' ') ? cmd + 3 : cmd + 6;
+        extract_token(arg, path, sizeof(path));
+        if (!path[0]) { console_puts("usage: mkdir <PATH>\n"); return; }
+        { int rc = fs_mkdir(path);
+          if (rc != FS_OK) fs_fail("mkdir", path, rc);
+          else console_printf("mkdir ok: %s\n", path); }
+    } else if (strncmp(cmd, "rmdir ", 6) == 0 ||
+               strncmp(cmd, "rd ", 3) == 0) {
+        char path[48];
+        const char *arg = (cmd[1] == 'd' && cmd[2] == ' ') ? cmd + 3 : cmd + 6;
+        extract_token(arg, path, sizeof(path));
+        if (!path[0]) { console_puts("usage: rmdir <PATH>\n"); return; }
+        { int rc = fs_rmdir(path);
+          if (rc != FS_OK) fs_fail("rmdir", path, rc);
+          else console_printf("rmdir ok: %s\n", path); }
+    } else if (strncmp(cmd, "del ", 4) == 0 ||
+               strncmp(cmd, "rm ", 3) == 0) {
+        char path[48];
+        const char *arg = (cmd[1] == 'm') ? cmd + 3 : cmd + 4;
+        extract_token(arg, path, sizeof(path));
+        if (!path[0]) { console_puts("usage: del <PATH>\n"); return; }
+        { int rc = fs_unlink(path);
+          if (rc != FS_OK) fs_fail("del", path, rc);
+          else console_printf("deleted: %s\n", path); }
+    } else if (strncmp(cmd, "ren ", 4) == 0 ||
+               strncmp(cmd, "mv ", 3) == 0) {
+        char oldp[48], newp[48];
+        const char *p = cmd + ((cmd[1] == 'v') ? 3 : 4);
+        p = extract_token(p, oldp, sizeof(oldp));
+        p = extract_token(p, newp, sizeof(newp));
+        if (!oldp[0] || !newp[0]) {
+            console_puts("usage: ren <OLD> <NEW>\n");
+            return;
+        }
+        { int rc = fs_rename(oldp, newp);
+          if (rc != FS_OK) fs_fail("ren", oldp, rc);
+          else console_printf("renamed: %s -> %s\n", oldp, newp); }
+    } else if (strncmp(cmd, "cd ", 3) == 0 ||
+               strncmp(cmd, "chdir ", 6) == 0) {
+        char path[48];
+        const char *arg = (cmd[2] == ' ') ? cmd + 3 : cmd + 6;
+        extract_token(arg, path, sizeof(path));
+        if (!path[0]) { console_printf("%s\n", fs_cwd_path()); return; }
+        { int rc = fs_chdir(path);
+          if (rc != FS_OK) fs_fail("cd", path, rc);
+          else console_printf("cwd=%s\n", fs_cwd_path()); }
+    } else if (strcmp(cmd, "pwd") == 0) {
+        console_printf("%s\n", fs_cwd_path());
+    } else if (strncmp(cmd, "trunc ", 6) == 0) {
+        char path[48], szbuf[16];
+        u64 newsize = 0;
+        const char *p = extract_token(cmd + 6, path, sizeof(path));
+        extract_token(p, szbuf, sizeof(szbuf));
+        if (!path[0] || !szbuf[0]) {
+            console_puts("usage: trunc <PATH> <SIZE>\n");
+            return;
+        }
+        for (u32 i = 0; szbuf[i]; i++) {
+            if (szbuf[i] < '0' || szbuf[i] > '9') { newsize = (u64)-1; break; }
+            newsize = newsize * 10 + (u64)(szbuf[i] - '0');
+        }
+        { int rc = fs_truncate(path, newsize);
+          if (rc != FS_OK) fs_fail("trunc", path, rc);
+          else console_printf("truncated %s to %u bytes\n", path, (u32)newsize); }
+    } else if (strncmp(cmd, "ls", 2) == 0 &&
+               (cmd[2] == 0 || cmd[2] == ' ')) {
+        char path[48];
+        path[0] = 0;
+        if (cmd[2] == ' ') extract_token(cmd + 3, path, sizeof(path));
+        do_ls(path[0] ? path : NULL);
+    } else if (strncmp(cmd, "cat ", 4) == 0) {
+        char path[48];
+        extract_token(cmd + 4, path, sizeof(path));
+        if (!path[0]) console_puts("usage: cat <PATH>\n");
+        else          do_cat(path);
     } else if (strcmp(cmd, "heap") == 0) {
         int rc;
         console_puts("running ring3 heap test (demand paging)...\n");
@@ -173,19 +283,6 @@ static void do_command(const char *cmd)
         pmm_dump_console();
     } else if (strcmp(cmd, "disk") == 0) {
         ahci_dump_console();
-    } else if (strcmp(cmd, "ls") == 0) {
-        do_ls();
-    } else if (strncmp(cmd, "cat ", 4) == 0) {
-        char up[40];
-        u32 i = 0;
-        /* FAT32 短名是大小写不敏感的，用户输入统一转大写再查 */
-        while (cmd[4 + i] && i < sizeof(up) - 1) {
-            char ch = cmd[4 + i];
-            if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
-            up[i++] = ch;
-        }
-        up[i] = 0;
-        do_cat(up);
     } else if (strcmp(cmd, "ticks") == 0) {
         console_printf("ticks=%u (approx %u seconds)\n", pit_ticks(), pit_ticks() / 100);
     } else if (strcmp(cmd, "cpu") == 0) {
@@ -483,8 +580,10 @@ void kmain64(void)
 
     {
         int mrc = fat32_mount();
-        if (mrc == 0)
-            klog("vfs: FAT32 volume mounted");
+        if (mrc == 0) {
+            fs_init();
+            klog("vfs: FAT32 volume mounted, cwd=\\ (Stage2.0 paths)");
+        }
         else if (!ahci_present())
             klog("vfs: no block device, filesystem not mounted");
         else

@@ -58,6 +58,12 @@ void console_putc(char c)
         if (cur_col >= VGA_COLS) { cur_col = 0; cur_row++; }
     }
     if (cur_row >= VGA_ROWS) console_scroll();
+
+    /* Stage2.0：VGA 文本控制台镜像到 COM1，
+     * 让无头自动化（qfs.py）能读到提示符、命令回显与 ls/cat 结果。
+     * 串口未初始化时写 THR 在 QEMU 下同样可收，真机早期字符可能丢弃，无害。 */
+    if (c == '\n') serial_putc('\r');
+    serial_putc(c);
 }
 
 void console_puts(const char *s)

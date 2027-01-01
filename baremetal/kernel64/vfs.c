@@ -1,16 +1,12 @@
 /* ============================================================
  * 虚拟文件系统层
- * - fd 表 + vnode 池，对接 FAT32 只读解析
- * - 本轮路径仅支持根目录单层文件名；子目录路径解析留后续
+ * - fd 表 + vnode 池，对接 FAT32
+ * - Stage2.0：open 走 fs_resolve 多级路径；fd 记录父目录与名字，
+ *   供删除/改名前做"文件被占用"检查。
  * ============================================================ */
 
 #include "vfs.h"
-
-extern int  fat32_mount(void);
-extern int  fat32_lookup(u32 dir_cluster, const char *name, struct vnode *out);
-extern u32  fat32_read(struct vnode *node, u64 offset, void *buf, u32 len);
-extern u32  fat32_root_cluster(void);
-extern int  fat32_mounted(void);
+#include "fs.h"
 
 static struct file  fd_table[VFS_MAX_OPEN];
 static struct vnode vnode_pool[VFS_MAX_OPEN];
@@ -30,14 +26,16 @@ static int alloc_fd(struct vnode **out_node)
 int vfs_open(const char *path, u32 mode)
 {
     struct vnode *node = NULL;
-    int fd = alloc_fd(&node);
+    struct vnode resolved;
+    int fd;
+
+    if (fs_resolve(path, &resolved) != FS_OK) return -1;
+    if (resolved.type != VNODE_FILE) return -2;
+
+    fd = alloc_fd(&node);
     if (fd < 0) return -1;
 
-    memset(node, 0, sizeof(*node));
-
-    /* 本轮：path 即根目录下的文件名（8.3 短名） */
-    if (fat32_lookup(fat32_root_cluster(), path, node) != 0) return -1;
-
+    *node = resolved;
     fd_table[fd].used   = 1;
     fd_table[fd].node   = node;
     fd_table[fd].offset = 0;
@@ -84,4 +82,19 @@ u64 vfs_tell(int fd)
 {
     if (fd < 0 || fd >= VFS_MAX_OPEN || !fd_table[fd].used) return 0;
     return fd_table[fd].offset;
+}
+
+/* Stage2.0：该目录下同名文件是否仍有打开的 fd（删除/改名占用检查）。
+ * 名字匹配复用 FAT 的大小写不敏感比较。 */
+int vfs_name_busy(u32 dir_cluster, const char *name)
+{
+    int i;
+    if (!name) return 0;
+    for (i = 0; i < VFS_MAX_OPEN; i++) {
+        if (fd_table[i].used && fd_table[i].node &&
+            fd_table[i].node->parent_cluster == dir_cluster &&
+            fat32_match(name, fd_table[i].node->name))
+            return 1;
+    }
+    return 0;
 }

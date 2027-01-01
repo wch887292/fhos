@@ -65,7 +65,7 @@ KERNEL64_C := kernel64/kmain64.c kernel64/console.c kernel64/serial.c \
               kernel64/pmm.c kernel64/paging64.c kernel64/thread.c \
               kernel64/proc.c \
               kernel64/pci.c kernel64/ahci.c \
-              kernel64/blk.c kernel64/fat32.c kernel64/vfs.c \
+              kernel64/blk.c kernel64/fat32.c kernel64/vfs.c kernel64/fs_path.c \
               kernel64/fhrpc.c kernel64/syscall.c kernel64/usermode.c \
               kernel64/umsched.c kernel64/pe.c kernel64/win32.c \
               kernel64/wm.c \

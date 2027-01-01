@@ -39,3 +39,18 @@ int strncmp(const char *a, const char *b, size_t n)
     }
     return 0;
 }
+
+char *strcpy(char *dst, const char *src)
+{
+    char *r = dst;
+    while ((*dst++ = *src++) != 0) {}
+    return r;
+}
+
+char *strcat(char *dst, const char *src)
+{
+    char *r = dst;
+    while (*dst) dst++;
+    while ((*dst++ = *src++) != 0) {}
+    return r;
+}
