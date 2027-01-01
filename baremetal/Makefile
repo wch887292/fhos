@@ -234,6 +234,21 @@ fsops-test: $(BUILD)/fhos.img $(FSOPS_PE)
 	$(PYTHON) tools/pe_persist_test.py --profile fsops \
 	    --img $(BUILD)/fhos.img --pe $(FSOPS_PE)
 
+# ---- Stage2.2a：真实 PE 经 user32/gdi32 stub 在帧缓冲画窗口 ----
+GUI_PE := $(BUILD)/GUI.EXE
+
+$(GUI_PE): user/gui_demo.c | $(BUILD)
+	$(MINGW) -nostartfiles -O2 -Wall \
+	    -Wl,--entry,_start -Wl,--subsystem,console \
+	    -Wl,--image-base,0x8000000000 \
+	    -o $@ $< -lgdi32 -luser32 -lkernel32
+	@echo "[ok] GUI.EXE $$(stat -c%s $@) bytes (mingw PE32+ GDI window)"
+
+.PHONY: gui-test
+gui-test: $(BUILD)/fhos.img $(GUI_PE)
+	$(PYTHON) tools/gui_pe_test.py \
+	    --img $(BUILD)/fhos.img --pe $(GUI_PE)
+
 clean:
 	rm -rf $(BUILD)
 # 6MB 映像的同一份代码：验证"映像可以超过 2MB"（Stage1.8.2）

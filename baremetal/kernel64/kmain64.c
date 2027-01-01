@@ -611,6 +611,17 @@ void kmain64(void)
     if (boot_persist)
         run_persist_selftest();
 
+    /* Stage2.2：图形模式提前初始化。gui=1 且 autorun 是 GUI PE 时，
+     * PE 的 GetDC/FillRect/TextOut 依赖帧缓冲已 modeset（GDI 调用本身不
+     * 懒初始化显卡）；文本验收盘 gui=0，这里不触发，行为与之前一致。 */
+    if (boot_gui && !gfx_ready()) {
+        int grc = gfx_init();
+        if (grc == 0)
+            klog("boot: graphics initialized before autorun");
+        else
+            klog("boot: gui=1 gfx_init failed rc=%d", grc);
+    }
+
     /* Stage1.11：开机自动运行指定 PE（BOOT.CFG autorun=NAME.EXE）。
      * umsched_run_pe 阻塞到该 PE 退出；无人值守跑用户态写文件验收用。 */
     if (boot_autorun[0]) {
@@ -621,13 +632,12 @@ void kmain64(void)
     }
 
     if (boot_gui) {
-        int rc = gfx_init();
-        if (rc == 0) {
+        if (gfx_ready()) {
             klog("boot: gui=1, entering desktop");
             wm_init();
             wm_run();                  /* 自动进桌面，正常不返回 */
         } else {
-            klog("boot: gui=1 but framebuffer init failed rc=%d", rc);
+            klog("boot: gui=1 but framebuffer unavailable");
         }
     }
 

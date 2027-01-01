@@ -9,7 +9,7 @@
 构建产物 `build/fhos.img` 是裸磁盘镜像，`dd` 写入 U 盘即可在普通 PC 上从 BIOS 启动；同一份镜像也能在 QEMU(x86_64) 里跑。
 
 ```
-当前阶段（Stage2.1）：用户态命名空间 ABI——内核 `fs_*` 接成 65-72 号系统调用（含按打开句柄截断 `ftruncate`），fhcrt/Win32 层提供 `CreateDirectoryA/RemoveDirectoryA/DeleteFileA/MoveFileA/SetCurrentDirectoryA/SetFilePointer/SetEndOfFile` 与 `GetLastError` 错误码映射；真实 mingw PE 经两轮 QEMU 掉电回环验证，`make check` 383 项全过（Stage2.0 已具备多级路径/cwd、mkdir/rmdir/del/ren/trunc/追加、fd 占用与错误码分级）
+当前阶段（Stage2.2a）：GUI PE 图形链路打通——`gui=1` 时在 autorun 前完成 modeset，真实 mingw PE 经 `user32/gdi32` 导入 stub（GetDC/FillRect/TextOutA 等 57-64 号系统调用）直接在帧缓冲画出窗口；`make gui-test` 用 QEMU 截图 + 五点像素校验，`make check` 392 项全过。（Stage2.1：65-72 号文件命名空间系统调用与 `CreateDirectoryA/DeleteFileA/MoveFileA/SetEndOfFile` 等 Win32 API、PE 掉电回环；Stage2.0：多级路径/cwd 与目录操作、错误码分级）
 已具备：长模式内核 + 进程对象 + 调度 + SYSCALL/SYSRET 与 Nt* 路由 + PCI/AHCI(SATA DMA 读/写)
         + VFS/FAT32 读写（ls / cat / write 真读写真盘）+ 用户段/TSS + ring3 调用 + 每进程独立 PML4
         + 4 个 ring3 进程同队列轮转、切换时换 CR3 与 TSS.RSP0 + PE32+ 映像从 FAT32 装载后 ring3 执行

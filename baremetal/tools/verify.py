@@ -1366,6 +1366,54 @@ def check_stage21(base):
           "host_contains" in pep and "G       TXT" in pep)
 
 
+def check_stage22(base):
+    """Stage2.2a：GUI PE 经 user32/gdi32 内核 stub 在帧缓冲绘制（图形模式并发前置）"""
+    km = _src(base, "kernel64/kmain64.c")
+    w32 = _src(base, "kernel64/win32.c")
+    demo = _src(base, "user/gui_demo.c")
+    mk = open(os.path.join(base, "Makefile"), encoding="utf-8").read()
+    gt = open(os.path.join(base, "tools/gui_pe_test.py"), encoding="utf-8").read()
+
+    check("S2.2a gui=1 时在 autorun 前完成 modeset（GDI 调用不懒初始化显卡）",
+          "graphics initialized before autorun" in km and
+          "if (boot_gui && !gfx_ready())" in km and
+          "arc = umsched_run_pe(boot_autorun)" in km)
+    check("S2.2a 无 autorun 时仍进入内核桌面 wm_run（原行为不回归）",
+          "wm_init();" in km and "wm_run();" in km)
+
+    check("S2.2a 内核 stub 表承接 user32/gdi32 的 DC/画刷/填充/文字 API",
+          all(t in w32 for t in
+              ('"user32.dll"', '"gdi32.dll"', '"GetDC"', '"FillRect"',
+               '"CreateSolidBrush"', '"SetTextColor"', '"SetBkMode"',
+               '"TextOutA"', '"SetBkColor"')) and
+          "SYS_GDI_TEXTOUT" in _src(base, "kernel64/syscall.c"))
+    check("S2.2a TextOutA 走 4 参搬运（hdc,x,y,str 经 rcx/rdx/r8/r9）",
+          '"TextOutA"' in w32 and "WM_ARG4" in w32 and
+          "w_emit_mov(p, 10, 9)" in w32)
+    check("S2.2a IAT 解析先 fhcrt 后按 DLL+名查内核 stub（gdi32 不被误判未解析）",
+          "idx = w_fhcrt_index(fname);" in w32 and
+          "idx = w_lookup(dll, fname);" in w32 and
+          "w_streq_ci(win_syms[i].dll, dll)" in w32)
+
+    check("S2.2a GUI PE 真实调用 GDI 画窗口并保活、打印完成标记",
+          all(t in demo for t in
+              ("GetDC(", "CreateSolidBrush(", "FillRect(", "TextOutA(",
+               "SetTextColor(", "SetBkMode(", "GUI_DRAW_OK", "Sleep(")))
+    check("S2.2a demo 含标题栏/客户区/红绿标识块/按钮等可校验图元",
+          all(t in demo for t in
+              ("CLR_TITLE", "CLR_CLIENT", "CLR_RED", "CLR_GREEN", "OK")))
+
+    check("S2.2a Makefile 提供 GUI.EXE（链 gdi32/user32）与 gui-test",
+          "GUI_PE := $(BUILD)/GUI.EXE" in mk and
+          "user/gui_demo.c" in mk and
+          "-lgdi32 -luser32 -lkernel32" in mk and "gui-test" in mk and
+          "tools/gui_pe_test.py" in mk)
+    check("S2.2a 截图自动化：造 gui=1+autorun 盘、等标记、monitor screendump、像素采样",
+          all(t in gt for t in
+              ('gui=1', "autorun=GUI.EXE", "GUI_DRAW_OK", "screendump",
+               "SAMPLES", "red-block", "titlebar", "parse_ppm")))
+
+
 def main():
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     check_elf(os.path.join(base, "build/boot32.elf"), False,
@@ -1413,10 +1461,11 @@ def main():
     check_win32_file_api(base)
     check_stage20(base)
     check_stage21(base)
+    check_stage22(base)
     check_hosttests(base)
 
     print("=" * 62)
-    print("Fhzfhos Stage2.1 验证（fs 命名空间系统调用 + PE/Win32 目录与截断；含历史回归）")
+    print("Fhzfhos Stage2.2a 验证（GUI PE 经 GDI stub 帧缓冲绘制；含历史回归）")
     print("=" * 62)
     passed = 0
     for name, ok, detail in results:
