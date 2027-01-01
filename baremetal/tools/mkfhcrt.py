@@ -38,6 +38,8 @@ EXPORT_NAMES = [
     # Stage2.1：命名空间 / 截断 / 当前目录
     "CreateDirectoryA", "RemoveDirectoryA", "DeleteFileA", "MoveFileA",
     "SetCurrentDirectoryA", "SetFilePointer", "SetEndOfFile",
+    # Stage2.2c：最小消息循环（user32 名，IAT 先解析 fhcrt）
+    "GetMessageA", "PeekMessageA",
 ]
 
 

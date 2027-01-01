@@ -264,6 +264,21 @@ input-test: $(BUILD)/fhos.img $(INPUT_PE)
 	$(PYTHON) tools/input_pe_test.py \
 	    --img $(BUILD)/fhos.img --pe $(INPUT_PE)
 
+# ---- Stage2.2c：GetMessageA 阻塞消息循环 PE ----
+MSG_PE := $(BUILD)/MSG.EXE
+
+$(MSG_PE): user/msg_demo.c | $(BUILD)
+	$(MINGW) -nostartfiles -O2 -Wall \
+	    -Wl,--entry,_start -Wl,--subsystem,console \
+	    -Wl,--image-base,0x8000000000 \
+	    -o $@ $< -lgdi32 -luser32 -lkernel32
+	@echo "[ok] MSG.EXE $$(stat -c%s $@) bytes (GetMessage loop PE)"
+
+.PHONY: msg-test
+msg-test: $(BUILD)/fhos.img $(MSG_PE)
+	$(PYTHON) tools/msg_pe_test.py \
+	    --img $(BUILD)/fhos.img --pe $(MSG_PE)
+
 clean:
 	rm -rf $(BUILD)
 # 6MB 映像的同一份代码：验证"映像可以超过 2MB"（Stage1.8.2）

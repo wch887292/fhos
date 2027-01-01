@@ -1428,12 +1428,13 @@ def check_stage22b(base):
           all(t in sh for t in ("u32 type", "u32 key", "u32 sc", "u32 flags")))
     check("S2.2b 内核非阻塞取键盘事件并经 win32_uwrite 回拷用户缓冲",
           '#include "keyboard.h"' in sc and
-          "static u64 nt_input_poll" in sc and
           "keyboard_poll_event(&ke)" in sc and
-          "win32_uwrite(p->pml4, a, &m, sizeof(m))" in sc and
+          "win32_uwrite(p->pml4, dst, &m, sizeof(m))" in sc and
+          "static u64 nt_input_poll" in sc and
           "[SYS_INPUT_POLL]" in sc)
     check("S2.2b 参数校验：缓冲为空或小于消息体返回 -1，队列空返回 0",
-          "b < sizeof(m)" in sc and "return 0;" in sc)
+          "dst == 0 || size < sizeof(m)" in sc and
+          "if (!keyboard_poll_event(&ke)) return 0;" in sc)
 
     check("S2.2b INPUT.EXE 经 int80 调 73 号并只响应空格按下事件",
           "SYS_INPUT_POLL 73" in demo and 'int $0x80' in demo and
@@ -1452,6 +1453,50 @@ def check_stage22b(base):
               ('"spc"', "sendkey", "INPUT_READY", "INPUT_KEY_OK",
                "GREEN", "RED", "wait_marker", "screendump")) and
           "wait_marker(q, 1" in it and "wait_marker(q, 2" in it)
+
+
+def check_stage22c(base):
+    """Stage2.2c：阻塞输入等待(74) + fhcrt GetMessageA/PeekMessageA 消息循环"""
+    sh = _src(base, "kernel64/syscall.h")
+    sc = _src(base, "kernel64/syscall.c")
+    fc = _src(base, "user/fhcrt.c")
+    mkpy = _src(base, "tools/mkfhcrt.py")
+    demo = _src(base, "user/msg_demo.c")
+    mk = open(os.path.join(base, "Makefile"), encoding="utf-8").read()
+    mt = open(os.path.join(base, "tools/msg_pe_test.py"), encoding="utf-8").read()
+
+    check("S2.2c 定义 74 号 SYS_INPUT_WAIT（含超时参数）",
+          re.search(r"#define\s+SYS_INPUT_WAIT\s+74\b", sh) and
+          "timeout_ms" in sh)
+    check("S2.2c 等待复用 input_fetch，按 10ms 睡眠切片直到事件/超时，不碰调度链表",
+          "static int input_fetch(" in sc and
+          "static u64 nt_input_wait(" in sc and
+          "pit_sleep_ms(10)" in sc and "[SYS_INPUT_WAIT]" in sc and
+          "waited >= timeout" in sc)
+
+    check("S2.2c fhcrt 定义 Win64 MSG 布局与 WM_CHAR/KEYDOWN/KEYUP",
+          "struct fhos_msg" in fc and "0x0102" in fc and
+          "WM_CHAR" in fc and "WM_KEYDOWN" in fc and "WM_KEYUP" in fc and
+          "m->wParam" in fc and "m->lParam" in fc)
+    check("S2.2c PeekMessageA 走 73、GetMessageA 循环走 74 阻塞等待",
+          "int PeekMessageA(" in fc and "int GetMessageA(" in fc and
+          "SYS_INPUT_POLL" in fc and "SYS_INPUT_WAIT" in fc and
+          "fhos_fill_msg" in fc)
+    check("S2.2c GetMessageA 已加入 fhcrt 导出白名单（IAT 可解析）",
+          '"GetMessageA"' in mkpy and '"PeekMessageA"' in mkpy)
+
+    check("S2.2c MSG.EXE 用标准 GetMessageA 循环响应 WM_CHAR 空格",
+          "GetMessageA(&msg" in demo and "WM_CHAR" in demo and
+          "MSG_READY" in demo and "MSG_KEY_OK" in demo and
+          "PeekMessageA(" in demo)
+    check("S2.2c Makefile 提供 MSG.EXE 与 msg-test",
+          "MSG_PE := $(BUILD)/MSG.EXE" in mk and
+          "user/msg_demo.c" in mk and "msg-test" in mk and
+          "tools/msg_pe_test.py" in mk)
+    check("S2.2c 自动化延迟注入验证阻塞唤醒 + 红->绿->红 + 计数2次",
+          all(t in mt for t in
+              ("sendkey", "MSG_READY", "MSG_KEY_OK", "delay",
+               "wait_count(q, 1", "wait_count(q, 2", "GREEN", "RED")))
 
 
 def main():
@@ -1503,6 +1548,7 @@ def main():
     check_stage21(base)
     check_stage22(base)
     check_stage22b(base)
+    check_stage22c(base)
     check_hosttests(base)
 
     print("=" * 62)

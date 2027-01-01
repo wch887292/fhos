@@ -70,6 +70,8 @@
 
 /* ---- Stage2.2b：用户态输入消息（非阻塞轮询原始键盘/鼠标事件） ---- */
 #define SYS_INPUT_POLL   73 /* rdi=用户缓冲, rsi=缓冲字节数 -> 1=事件 0=空 -1=错 */
+/* ---- Stage2.2c：阻塞等待输入（无事件时按 tick 睡眠，超时返回） ---- */
+#define SYS_INPUT_WAIT   74 /* rdi=缓冲, rsi=大小, rdx=timeout_ms(0=非阻塞) -> 1/0/-1 */
 
 /* 与用户态约定的定长消息（24 字节，字段均为 u32，避免对齐/指针问题） */
 struct fhos_input_msg {

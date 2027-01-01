@@ -59,6 +59,19 @@ typedef unsigned long long size_t_f;
 #define SYS_FS_LASTERR    71u
 #define SYS_FS_FTRUNCATE  72u   /* (fd, size) 按打开句柄截断 */
 
+/* ---- Stage2.2b/c：输入消息 ---- */
+#define SYS_INPUT_POLL    73u   /* (msg, size) -> 1 事件 / 0 空 / -1 错 */
+#define SYS_INPUT_WAIT    74u   /* (msg, size, timeout_ms) -> 1 / 0 超时 / -1 */
+
+/* 与内核 struct fhos_input_msg 一致（24 字节） */
+struct fhos_input_msg {
+    u32 type;   /* 1=按下 2=松开 */
+    u32 key;    /* 可打印 ASCII；功能键为 0 */
+    u32 sc;
+    u32 flags;  /* bit0 shift / bit1 ctrl / bit2 alt */
+    int x, y;
+};
+
 #ifndef FHCRT_HOST_TEST
 static inline u64 fc_sys(u64 nr, u64 a, u64 b, u64 c)
 {
@@ -1376,6 +1389,98 @@ u64 Sleep(u32 ms)
 }
 
 u32 GetLastError(void) { return g_winerr; }
+
+/* ============================================================
+ * Stage2.2c：最小 Win32 消息循环
+ *
+ * 内核目前只提供键盘原始事件（73 轮询 / 74 等待），没有按窗口的消息
+ * 队列与 HWND/WndProc。这里把原始事件翻译成 Win32 MSG 形态，供真实 PE
+ * 用 GetMessageA/PeekMessageA 链接（mingw 的 libuser32 提供同名导入桩，
+ * 运行时 IAT 先解析到 fhcrt）。
+ *
+ * 简化约定（非完整 Win32 语义）：
+ *  - 一个物理事件只产出一条消息：可打印字符的"按下"直接给 WM_CHAR，
+ *    不另发 WM_KEYDOWN；功能键按下给 WM_KEYDOWN（wParam 暂为扫描码，
+ *    不是标准虚拟键码）；松开给 WM_KEYUP。
+ *  - hwnd 恒为 0，不做窗口过滤；PeekMessage 仅支持移除式取消息
+ *    （PM_REMOVE），不支持 PM_NOREMOVE 窥探。
+ *  - 没有 WM_QUIT，GetMessageA 成功时恒返回 TRUE；出错返回 0。
+ * ============================================================ */
+#define WM_KEYDOWN 0x0100u
+#define WM_KEYUP   0x0101u
+#define WM_CHAR    0x0102u
+
+struct fhos_point { long x; long y; };
+
+/* Win64 MSG 布局：hwnd@0 message@8 wParam@16 lParam@24 time@32 pt@36，共48 */
+struct fhos_msg {
+    void           *hwnd;
+    u32             message;
+    u32             _pad;
+    u64             wParam;
+    i64             lParam;
+    u32             time;
+    struct fhos_point pt;
+};
+
+static void fhos_fill_msg(struct fhos_msg *m, const struct fhos_input_msg *e)
+{
+    unsigned i;
+    /* fhcrt 为无库 PE（无 memset 导入），手写清零 */
+    for (i = 0; i < sizeof(*m); i++)
+        ((unsigned char *)m)[i] = 0;
+    m->time  = (u32)fc_sys(SYS_FC_TICKS, 0, 0, 0);
+    /* lParam 低字节放扫描码，高位放 shift/ctrl/alt 状态 */
+    m->lParam = (i64)(e->sc & 0xffu) | ((u64)(e->flags & 7u) << 24);
+
+    if (e->type == 2u) {                 /* 松开 */
+        m->message = WM_KEYUP;
+        m->wParam  = e->key ? (u64)e->key : (u64)e->sc;
+    } else if (e->key) {                /* 可打印按下 -> 字符 */
+        m->message = WM_CHAR;
+        m->wParam  = e->key;
+    } else {                            /* 功能键按下 */
+        m->message = WM_KEYDOWN;
+        m->wParam  = e->sc;
+    }
+}
+
+int PeekMessageA(struct fhos_msg *msg, void *hwnd,
+                 u32 min_filter, u32 max_filter, u32 remove)
+{
+    struct fhos_input_msg e;
+    long r;
+
+    (void)hwnd; (void)min_filter; (void)max_filter; (void)remove;
+    if (!msg) return 0;
+
+    r = (long)fc_sys(SYS_INPUT_POLL, (u64)&e, (u64)sizeof(e), 0);
+    if (r == 1) {
+        fhos_fill_msg(msg, &e);
+        return 1;
+    }
+    return 0;
+}
+
+int GetMessageA(struct fhos_msg *msg, void *hwnd,
+                u32 min_filter, u32 max_filter)
+{
+    struct fhos_input_msg e;
+
+    (void)hwnd; (void)min_filter; (void)max_filter;
+    if (!msg) return 0;
+
+    for (;;) {
+        /* 每次在内核最多等 1000ms，超时切片回用户态续等，避免永久阻塞 */
+        u64 r = fc_sys(SYS_INPUT_WAIT, (u64)&e, (u64)sizeof(e), 1000u);
+        if (r == 1) {
+            fhos_fill_msg(msg, &e);
+            return 1;
+        }
+        if (r == (u64)-1) return 0;     /* 参数/地址错误 */
+        /* r==0：本片超时，继续等待 */
+    }
+}
 
 void GetStartupInfoA(void *si)
 {

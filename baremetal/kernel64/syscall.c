@@ -461,14 +461,14 @@ static u64 nt_fs_lasterr(u64 a, u64 b, u64 c, u64 d, u64 e)
  * 非阻塞取一个原始键盘事件并拷贝到用户定长结构。GUI PE 独占图形模式时
  * 没有 wm_poll 消费键盘队列，事件由 IRQ1 入队、在这里被 PE 取走。
  * 返回 1=有事件，0=队列空，(u64)-1=参数/地址错误。 */
-static u64 nt_input_poll(u64 a, u64 b, u64 c, u64 d, u64 e)
+/* 取一个键盘事件并回拷用户缓冲。
+ * 返回 1=已拷回事件，0=队列空，-1=参数/地址错误。 */
+static int input_fetch(struct process *p, u64 dst, u64 size)
 {
-    struct process *p = proc_current();
     struct kbd_event ke;
     struct fhos_input_msg m;
 
-    (void)c; (void)d; (void)e;
-    if (!p || !p->pml4 || a == 0 || b < sizeof(m)) return (u64)-1;
+    if (!p || !p->pml4 || dst == 0 || size < sizeof(m)) return -1;
     if (!keyboard_poll_event(&ke)) return 0;
 
     memset(&m, 0, sizeof(m));
@@ -479,8 +479,39 @@ static u64 nt_input_poll(u64 a, u64 b, u64 c, u64 d, u64 e)
               (ke.alt ? 4u : 0);
     m.x = 0; m.y = 0;                 /* 鼠标消息留下一刀 */
 
-    if (win32_uwrite(p->pml4, a, &m, sizeof(m)) != 0) return (u64)-1;
+    if (win32_uwrite(p->pml4, dst, &m, sizeof(m)) != 0) return -1;
     return 1;
+}
+
+static u64 nt_input_poll(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)c; (void)d; (void)e;
+    return (u64)(long long)input_fetch(proc_current(), a, b);
+}
+
+/* Stage2.2c：等待输入。timeout_ms=0 等价非阻塞；否则以 10ms 粒度
+ * 睡眠（pit_sleep_ms 内部 hlt，键盘/时钟中断可唤醒），取到事件返回 1，
+ * 超时返回 0。不触碰线程就绪链表，避免重入调度器。 */
+static u64 nt_input_wait(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    struct process *p = proc_current();
+    u32 timeout = (u32)c;
+    u32 waited = 0;
+    int r;
+
+    (void)d; (void)e;
+    if (timeout > 60000u) timeout = 60000u;   /* 单次最多等 60s，防溢出 */
+
+    for (;;) {
+        r = input_fetch(p, a, b);
+        if (r != 0) return (u64)(long long)r;   /* 1 或 -1 */
+        if (timeout == 0 || waited >= timeout) return 0;
+        /* int80 经中断门进入时 IF=0；睡眠前必须开中断，否则 hlt 等不到
+         * PIT 滴答（ticks 不增长）和键盘 IRQ，会永久停住。 */
+        __asm__ volatile("sti");
+        pit_sleep_ms(10);
+        waited += 10u;
+    }
 }
 
 /* ---------- Stage1.8.7：目录遍历 ----------
@@ -958,6 +989,7 @@ static sys_fn sys_table[] = {
     [SYS_FS_LASTERR]       = nt_fs_lasterr,
     [SYS_FS_FTRUNCATE]     = nt_fs_ftruncate,
     [SYS_INPUT_POLL]       = nt_input_poll,
+    [SYS_INPUT_WAIT]       = nt_input_wait,
 };
 
 #define SYS_COUNT (sizeof(sys_table) / sizeof(sys_table[0]))
