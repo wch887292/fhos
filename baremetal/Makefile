@@ -181,7 +181,7 @@ $(BUILD)/fhos.img: $(BUILD)/mbr.bin $(BUILD)/stage2.bin $(BUILD)/boot32.bin $(BU
 $(BUILD):
 	@mkdir -p $(BUILD)
 
-check: $(BUILD)/fhos.img
+check: $(BUILD)/fhos.img $(PE_EXE)
 	$(PYTHON) tools/verify.py
 
 clean:
