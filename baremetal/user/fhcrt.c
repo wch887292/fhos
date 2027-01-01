@@ -550,7 +550,10 @@ typedef struct {
     int  eof;
     int  err;
     char name[32];
+    u32  magic;       /* FC_FFILE_MAGIC：把 FFILE* 与内核小句柄区分开 */
 } FFILE;
+
+#define FC_FFILE_MAGIC 0x46484631u   /* 'FHF1' */
 
 /* 关键：__acrt_iob_func 在 mingw 内部按 48 字节步长算 stdout/stdin/stderr
  * （lea (%rcx,%rcx,2) / shl $4 = 48*i）。所以这三个"标准流"必须是一块
@@ -658,6 +661,7 @@ FFILE *fopen(const char *name, const char *mode)
     if (!f) return 0;
     m_set(f, 0, sizeof(*f));
     f->fd = -1;
+    f->magic = FC_FFILE_MAGIC;
     fc_strncpy2(f->name, name, sizeof(f->name));
 
     if (w) {
@@ -924,6 +928,143 @@ char *_fullpath(char *abs, const char *rel, size_t_f maxlen)
     while (rel[i] && i + 1 < maxlen) { abs[i] = rel[i]; i++; }
     abs[i] = 0;
     return abs;
+}
+
+/* ============================================================
+ * Win32 文件句柄 API（Stage1.11）
+ *
+ * 不少真实 PE 直接调 CreateFileA/WriteFile/ReadFile/CloseHandle 而非
+ * msvcrt stdio。这里在用户态把"文件句柄"直接复用上面的 FFILE 缓冲：
+ *   - 文件句柄 = FFILE*（带 magic）；
+ *   - GetStdHandle 返回的标准句柄是 0x10xx 小整数，WriteFile 走控制台；
+ *   - 内核 Find 句柄也是小整数，CloseHandle 转给内核 SYS_W32_CLOSEHANDLE。
+ *
+ * 写模型与 stdio 一致：写内容在 CloseHandle -> fclose 时才整文件落盘；
+ * 已存在文件只支持"整体截断覆盖"(CREATE_ALWAYS/TRUNCATE_EXISTING) 或
+ * "追加扩展"(OPEN_ALWAYS)，不支持在旧内容中间随机改写。
+ * ============================================================ */
+#define FC_INVALID_HANDLE   ((void *)(u64)-1)
+#define FC_GENERIC_READ     0x80000000u
+#define FC_GENERIC_WRITE    0x40000000u
+#define FC_CREATE_NEW       1u
+#define FC_CREATE_ALWAYS    2u
+#define FC_OPEN_EXISTING    3u
+#define FC_OPEN_ALWAYS      4u
+#define FC_TRUNCATE_EXISTING 5u
+#define SYS_W32_CLOSEHANDLE 16u
+
+static int fc_is_file_handle(void *h)
+{
+    u64 v = (u64)h;
+    FFILE *f;
+
+    /* 内核句柄（标准 0x10xx / Find 序号）是小整数；-1 类是伪句柄 */
+    if (v < 0x10000ULL) return 0;
+    if (v >= 0xFFFFFFFFFFFF0000ULL) return 0;
+    f = (FFILE *)h;
+    return f->magic == FC_FFILE_MAGIC;
+}
+
+void *CreateFileA(const char *name, u32 access, u32 share, void *sec,
+                  u32 disposition, u32 flags, void *tmpl)
+{
+    int want_read = (access & FC_GENERIC_READ) && !(access & FC_GENERIC_WRITE);
+    int exists;
+    FFILE *f;
+
+    (void)share; (void)sec; (void)flags; (void)tmpl;
+    if (!name) return FC_INVALID_HANDLE;
+
+    exists = (fc_sys(SYS_FILE_SIZE, (u64)name, 0, 0) != (u64)-1);
+
+    if (want_read) {
+        if (disposition == FC_OPEN_EXISTING && !exists)
+            return FC_INVALID_HANDLE;
+        f = (FFILE *)fopen(name, "r");
+        if (!f && disposition == FC_OPEN_ALWAYS) {
+            FFILE *c = (FFILE *)fopen(name, "w");   /* 不存在：先建空文件 */
+            if (c) fclose(c);
+            f = (FFILE *)fopen(name, "r");
+        }
+        return f ? (void *)f : FC_INVALID_HANDLE;
+    }
+
+    /* 只写 / 读写（同句柄读写暂不支持，按写处理） */
+    switch (disposition) {
+    case FC_CREATE_NEW:
+        if (exists) return FC_INVALID_HANDLE;
+        f = (FFILE *)fopen(name, "w");
+        break;
+    case FC_CREATE_ALWAYS:
+    case FC_TRUNCATE_EXISTING:
+        f = (FFILE *)fopen(name, "w");
+        break;
+    case FC_OPEN_ALWAYS:
+        /* 已存在只能追加扩展，不存在则新建 */
+        f = (FFILE *)fopen(name, exists ? "a" : "w");
+        break;
+    case FC_OPEN_EXISTING:
+        /* 不支持打开旧文件做随机位置覆盖写：明确失败，避免静默损坏 */
+        if (!exists) return FC_INVALID_HANDLE;
+        return FC_INVALID_HANDLE;
+    default:
+        return FC_INVALID_HANDLE;
+    }
+    return f ? (void *)f : FC_INVALID_HANDLE;
+}
+
+int WriteFile(void *h, const void *buf, u32 len, u32 *written, void *ov)
+{
+    FFILE *f;
+    u64 n;
+
+    (void)ov;
+    if (written) *written = 0;
+    if (!h || !buf) return 0;
+
+    if (fc_is_file_handle(h)) {
+        f = (FFILE *)h;
+        if (!f->wmode) return 0;            /* 读句柄不可写 */
+        fc_fwrite_raw(f, buf, len);
+        if (f->err) return 0;
+        if (written) *written = len;
+        return 1;
+    }
+
+    /* 标准输出/错误等小句柄：走控制台 + 串口（40 号内部按 512 分段） */
+    n = fc_sys(SYS_FC_WRITE, (u64)buf, (u64)len, 0);
+    if (n == (u64)-1) return 0;
+    if (written) *written = (u32)n;
+    return 1;
+}
+
+int ReadFile(void *h, void *buf, u32 len, u32 *read, void *ov)
+{
+    FFILE *f;
+    u64 n;
+
+    (void)ov;
+    if (read) *read = 0;
+    if (!fc_is_file_handle(h) || !buf) return 0;
+
+    f = (FFILE *)h;
+    if (f->wmode || f->fd < 0) return 0;
+
+    n = fc_sys(SYS_FILE_READ, (u64)f->fd, (u64)buf, (u64)len);
+    if (n == (u64)-1) { f->err = 1; return 0; }
+    f->pos += (u32)n;
+    if (read) *read = (u32)n;
+    return 1;
+}
+
+int CloseHandle(void *h)
+{
+    if (!h) return 0;
+    if (fc_is_file_handle(h))
+        return fclose((FFILE *)h) == 0;
+    /* 标准句柄 / Find 句柄：内核关闭目前是幂等成功 */
+    fc_sys(SYS_W32_CLOSEHANDLE, (u64)h, 0, 0);
+    return 1;
 }
 #else
 static void fc_emit(const char *s, size_t_f n) { fc_puts(s, n); }

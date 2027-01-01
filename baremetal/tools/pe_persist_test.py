@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
 """Fhzfhos 用户态 PE 写文件 / 掉电回环自动化（QEMU 无头，Stage1.11）。
 
-与 persist_test.py 的区别：写动作不是内核自检函数做的，而是一个真实的
-mingw-w64 PE32+ 程序 ``PERSIST.EXE`` 经 fhcrt stdio 完成：
+支持两套 profile：
 
-    PE fopen("w")/fwrite/fclose -> SYS_FILE_WRITEOUT(49)
-       fopen("a")/fwrite/fclose -> SYS_FILE_APPEND(50)
-       -> FAT32 写/追加 + AHCI FLUSH -> PETEST.TXT
+* stdio（默认）：PERSIST.EXE 经 fhcrt msvcrt stdio
+  （fopen/fwrite/fclose -> SYS_FILE_WRITEOUT/APPEND）写 PETEST.TXT；
+* win32：W32FILE.EXE 经 fhcrt 的 Win32 文件句柄
+  （CreateFileA/WriteFile/CloseHandle）写 W32TEST.TXT。
 
-编排：
-  1. 数据盘放 BOOT.CFG(gui=0, autorun=PERSIST.EXE) 和 PERSIST.EXE；
-  2. 第一次启动内核自动运行 PE，PE 新建+追加+即时读回，串口出
-     ``PE_WRITE_OK`` 后直接 SIGKILL（模拟掉电）；
-  3. 第二次启动同一 PE，它发现文件已存在，只读比对，出 ``PE_REBOOT_OK``；
+编排一致：
+  1. 数据盘放 BOOT.CFG(gui=0, autorun=<PE>) 与 PE 本体；
+  2. 第一次启动内核自动运行 PE，写后即时读回，串口出 ``*_WRITE_OK``
+     后直接 SIGKILL（模拟掉电）；
+  3. 第二次启动同一 PE 走只读校验分支，出 ``*_REBOOT_OK``；
   4. 宿主侧在数据盘镜像字节里复核两段内容。
 
 用法：
   make pe-persist-test
-  python3 tools/pe_persist_test.py --img build/fhos.img --pe build/PERSIST.EXE
+  make w32-persist-test
+  python3 tools/pe_persist_test.py --profile stdio \
+      --img build/fhos.img --pe build/PERSIST.EXE
 """
 import argparse
 import os
@@ -29,35 +31,54 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mkfat32 import build as build_fat_image  # noqa: E402
 from persist_test import boot_once, tail, log  # noqa: E402
 
-PE_NAME = "PERSIST.EXE"
-DATA_NAME = "PETEST.TXT"
-SEG1 = b"PE-PERSIST-SEG1-0123456789\n"
-SEG2 = b"PE-PERSIST-SEG2-ABCDEFGHIJ\n"
-EXPECT = SEG1 + SEG2
+PROFILES = {
+    "stdio": {
+        "pe": "build/PERSIST.EXE",
+        "data": "PETEST.TXT",
+        "seg1": b"PE-PERSIST-SEG1-0123456789\n",
+        "seg2": b"PE-PERSIST-SEG2-ABCDEFGHIJ\n",
+        "want1": b"PE_WRITE_OK",
+        "want2": b"PE_REBOOT_OK",
+    },
+    "win32": {
+        "pe": "build/W32FILE.EXE",
+        "data": "W32TEST.TXT",
+        "seg1": b"W32-FILE-SEG1-0123456789\n",
+        "seg2": b"W32-FILE-SEG2-ABCDEFGHIJ\n",
+        "want1": b"W32_WRITE_OK",
+        "want2": b"W32_REBOOT_OK",
+    },
+}
 
-BOOT_CFG = ("gui=0\nmouse=0\nautorun=%s\n" % PE_NAME).encode("ascii")
-
-# 任一阶段出现这些串都提前判失败，不必干等超时
+# 任一阶段出现这些子串都提前判失败，不必干等超时
 FAIL_MARKERS = (
-    b"PE_WRITE_FAIL",
-    b"PE_REBOOT_FAIL",
+    b"WRITE_FAIL",
+    b"REBOOT_FAIL",
     b"UNRESOLVED import",
     b"load FAILED",
-    b"autorun: %s finished rc=-" % PE_NAME.encode("ascii"),
 )
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Fhzfhos PE 用户态写文件掉电回环")
+    ap.add_argument("--profile", choices=sorted(PROFILES), default="stdio",
+                    help="stdio=fhcrt C 文件流；win32=CreateFileA/WriteFile")
     ap.add_argument("--img", default="build/fhos.img",
                     help="内核裸磁盘镜像（默认 build/fhos.img）")
-    ap.add_argument("--pe", default="build/PERSIST.EXE",
-                    help="待自动运行的 PE32+ 程序（默认 build/PERSIST.EXE）")
+    ap.add_argument("--pe", default=None,
+                    help="待运行 PE（默认按 profile 取 build/*.EXE）")
     ap.add_argument("--work", default="", help="工作目录（默认临时目录）")
     ap.add_argument("--timeout", type=float, default=60.0,
                     help="单次启动等待标记秒数（默认 60，PE 装载较慢）")
     ap.add_argument("--qemu", default="", help="qemu-system-x86_64 路径")
     a = ap.parse_args()
+
+    prof = PROFILES[a.profile]
+    pe_path = a.pe or prof["pe"]
+    seg1, seg2 = prof["seg1"], prof["seg2"]
+    expect = seg1 + seg2
+    want1, want2 = prof["want1"], prof["want2"]
+    data_name = prof["data"]
 
     qemu = a.qemu or os.environ.get("QEMU") or shutil.which("qemu-system-x86_64") \
         or "/usr/bin/qemu-system-x86_64"
@@ -68,15 +89,19 @@ def main() -> int:
     if not os.path.exists(a.img):
         log("FAIL: 系统镜像不存在：%s（先 make）" % a.img)
         return 2
-    if not os.path.exists(a.pe):
-        log("FAIL: PE 不存在：%s（先 make %s）" % (a.pe, PE_NAME))
+    if not os.path.exists(pe_path):
+        log("FAIL: PE 不存在：%s（先 make 对应目标）" % pe_path)
         return 2
 
-    with open(a.pe, "rb") as f:
+    with open(pe_path, "rb") as f:
         pe_bytes = f.read()
     if pe_bytes[:2] != b"MZ":
-        log("FAIL: %s 不是有效 PE（缺 MZ 头）" % a.pe)
+        log("FAIL: %s 不是有效 PE（缺 MZ 头）" % pe_path)
         return 2
+
+    # BOOT.CFG autorun 与数据盘里的 PE 名都用大写 8.3
+    autorun_name = os.path.basename(pe_path).upper()
+    boot_cfg = ("gui=0\nmouse=0\nautorun=%s\n" % autorun_name).encode("ascii")
 
     work = a.work or tempfile.mkdtemp(prefix="fhos-pepersist-")
     os.makedirs(work, exist_ok=True)
@@ -84,52 +109,53 @@ def main() -> int:
     data_img = os.path.join(work, "data.img")
     shutil.copyfile(a.img, sys_img)
 
-    # 干净数据盘：BOOT.CFG 指定 autorun，PE 本体一并放入；PETEST.TXT 由 PE 创建
+    # 干净数据盘：BOOT.CFG 指定 autorun，PE 本体一并放入；数据文件由 PE 创建
     with open(data_img, "wb") as f:
         f.write(build_fat_image(64, [
-            ("BOOT.CFG", BOOT_CFG),
-            (PE_NAME, pe_bytes),
+            ("BOOT.CFG", boot_cfg),
+            (autorun_name, pe_bytes),
         ]))
 
-    log("工作目录 %s" % work)
-    log("PE=%s (%d 字节)，目标数据文件 %s（%d 字节）" %
-        (a.pe, len(pe_bytes), DATA_NAME, len(EXPECT)))
+    log("[%s] 工作目录 %s" % (a.profile, work))
+    log("PE=%s (%d 字节)，autorun=%s，目标 %s（%d 字节）" %
+        (pe_path, len(pe_bytes), autorun_name, data_name, len(expect)))
 
-    # ---------- 第一次：PE 新建 + 追加 + 即时读回，然后掉电 ----------
-    log("第一次启动：autorun 运行 %s，fopen w/a 写 %s" % (PE_NAME, DATA_NAME))
+    # ---------- 第一次：写 + 即时读回，然后掉电 ----------
+    log("第一次启动：autorun 运行 %s 写 %s" % (autorun_name, data_name))
     ok1, log1 = boot_once(
         qemu, sys_img, data_img,
         os.path.join(work, "serial1.log"), a.timeout,
-        b"PE_WRITE_OK", FAIL_MARKERS)
+        want1, FAIL_MARKERS)
     if not ok1:
-        log("FAIL: 首次启动未得到 PE_WRITE_OK")
+        log("FAIL: 首次启动未得到 %s" % want1.decode())
         print(tail(log1, 4000))
         return 2
-    log("PE 首次写+追加+即时读回通过")
+    log("PE 首次写入+即时读回通过（%s）" % want1.decode())
 
-    # ---------- 第二次：掉电重启，同一 PE 走只读校验分支 ----------
+    # ---------- 第二次：掉电重启，同一 PE 走只读校验 ----------
     log("已 SIGKILL 模拟掉电；第二次启动，PE 应读到完整文件")
     ok2, log2 = boot_once(
         qemu, sys_img, data_img,
         os.path.join(work, "serial2.log"), a.timeout,
-        b"PE_REBOOT_OK", FAIL_MARKERS)
+        want2, FAIL_MARKERS)
     if not ok2:
-        log("FAIL: 重启后未得到 PE_REBOOT_OK（用户态写入未持久化或读回不一致）")
+        log("FAIL: 重启后未得到 %s（用户态写入未持久化或读回不一致）" %
+            want2.decode())
         print(tail(log2, 4000))
         return 2
-    log("PE 重启只读校验通过")
+    log("PE 重启只读校验通过（%s）" % want2.decode())
 
     # ---------- 宿主侧第三方字节复核 ----------
     disk = open(data_img, "rb").read()
-    if not (SEG1 in disk and SEG2 in disk):
+    if not (seg1 in disk and seg2 in disk):
         log("FAIL: 宿主镜像未找到 PE 写入的完整两段 "
-            "(seg1=%s seg2=%s)" % (SEG1 in disk, SEG2 in disk))
+            "(seg1=%s seg2=%s)" % (seg1 in disk, seg2 in disk))
         return 2
-    log("宿主镜像复核：PE 两段数据均在（连续拼接=%s）" % (EXPECT in disk))
+    log("宿主镜像复核：两段数据均在（连续拼接=%s）" % (expect in disk))
 
-    log("PASS: 真实 PE 经 fhcrt/int0x80/FAT32/AHCI 写入，掉电重启后完整保留")
+    log("PASS[%s]: 真实 PE 用户态写入在掉电重启后完整保留" % a.profile)
     print("=" * 60)
-    print("PASS PE user-mode write power-loss roundtrip")
+    print("PASS PE(%s) user-mode write power-loss roundtrip" % a.profile)
     return 0
 
 

@@ -1153,6 +1153,42 @@ def check_pe_user_write(base):
           "pe_persist_test.py" in doc and "autorun" in doc)
 
 
+def check_win32_file_api(base):
+    """Stage1.11：fhcrt 用户态 Win32 文件句柄 API 接线守护。"""
+    def read(rel):
+        p = os.path.join(base, rel)
+        if not os.path.exists(p):
+            return ""
+        with open(p, encoding="utf-8") as f:
+            return f.read()
+
+    crt = read("user/fhcrt.c")
+    demo = read("user/winfile_demo.c")
+    exp = read("tools/mkfhcrt.py")
+    mk = read("Makefile")
+    pt = read("tools/pe_persist_test.py")
+
+    check("S1.12 fhcrt 实现 CreateFileA/WriteFile/ReadFile/CloseHandle",
+          all(s in crt for s in (
+              "void *CreateFileA(", "int WriteFile(", "int ReadFile(",
+              "int CloseHandle(", "FC_FFILE_MAGIC")))
+    check("S1.12 文件句柄与标准/Find 小句柄分流且关闭落盘",
+          "fc_is_file_handle" in crt and
+          "fclose((FFILE *)h)" in crt and
+          "fc_fwrite_raw(f, buf, len)" in crt)
+    check("S1.12 mkfhcrt 导出 Win32 文件四符号",
+          all(('"%s"' % n) in exp for n in
+              ("CreateFileA", "WriteFile", "ReadFile", "CloseHandle")))
+    check("S1.12 Win32 API PE 用例覆盖写/读/重启标记",
+          all(s in demo for s in (
+              "CreateFileA", "WriteFile", "ReadFile", "CloseHandle",
+              "W32_WRITE_OK", "W32_REBOOT_OK")))
+    check("S1.12 Makefile 与测试脚本提供 w32 profile",
+          "W32FILE.EXE" in mk and "w32-persist-test:" in mk and
+          "winfile_demo.c" in mk and '"win32"' in pt and
+          "W32_WRITE_OK" in pt)
+
+
 def main():
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     check_elf(os.path.join(base, "build/boot32.elf"), False,
@@ -1193,6 +1229,7 @@ def main():
     check_stage19(base)
     check_persist_roundtrip(base)
     check_pe_user_write(base)
+    check_win32_file_api(base)
     check_hosttests(base)
 
     print("=" * 62)

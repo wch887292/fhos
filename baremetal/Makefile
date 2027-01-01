@@ -201,7 +201,23 @@ $(PERSIST_PE): user/persist_demo.c | $(BUILD)
 
 .PHONY: pe-persist-test
 pe-persist-test: $(BUILD)/fhos.img $(PERSIST_PE)
-	$(PYTHON) tools/pe_persist_test.py --img $(BUILD)/fhos.img --pe $(PERSIST_PE)
+	$(PYTHON) tools/pe_persist_test.py --profile stdio \
+	    --img $(BUILD)/fhos.img --pe $(PERSIST_PE)
+
+# ---- Stage1.11：真实 PE 经 Win32 CreateFileA/WriteFile 写文件 ----
+W32FILE_PE := $(BUILD)/W32FILE.EXE
+
+$(W32FILE_PE): user/winfile_demo.c | $(BUILD)
+	$(MINGW) -nostartfiles -O2 -Wall \
+	    -Wl,--entry,_start -Wl,--subsystem,console \
+	    -Wl,--image-base,0x8000000000 \
+	    -o $@ $< -lkernel32
+	@echo "[ok] W32FILE.EXE $$(stat -c%s $@) bytes (mingw PE32+ Win32 file API)"
+
+.PHONY: w32-persist-test
+w32-persist-test: $(BUILD)/fhos.img $(W32FILE_PE)
+	$(PYTHON) tools/pe_persist_test.py --profile win32 \
+	    --img $(BUILD)/fhos.img --pe $(W32FILE_PE)
 
 clean:
 	rm -rf $(BUILD)

@@ -28,6 +28,8 @@ EXPORT_NAMES = [
     "_findfirst64", "_findnext64", "_findclose", "_fullpath", "strcpy", "strncpy", "puts", "putchar", "feof", "ferror",
     "clearerr", "remove",
     # ---- kernel32 ----
+    # Stage1.11：文件句柄 API 在 fhcrt 用户态复用 stdio 缓冲实现
+    "CloseHandle", "CreateFileA", "ReadFile", "WriteFile",
     "DeleteCriticalSection", "EnterCriticalSection", "GetLastError",
     "GetStartupInfoA", "InitializeCriticalSection", "IsDBCSLeadByteEx",
     "LeaveCriticalSection", "MultiByteToWideChar", "SetUnhandledExceptionFilter",

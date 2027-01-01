@@ -61,7 +61,8 @@ python3 tools/pe_persist_test.py  # 真实 PE 经 fhcrt 写文件的掉电回环
 python3 tools/verify.py           # 离线静态/结构校验（项数见脚本末尾输出）
 make check                        # 同上（含宿主单元测试）
 make persist-test                 # 等价于 persist_test.py（需 qemu-system-x86_64）
-make pe-persist-test              # 构建 PERSIST.EXE 并跑 PE 掉电回环
+make pe-persist-test              # PERSIST.EXE：fhcrt stdio 写文件掉电回环
+make w32-persist-test             # W32FILE.EXE：Win32 CreateFile/WriteFile 掉电回环
 ```
 
 `qdesk.py` 判定条件：串口出现 `WM READY`、首帧颜色数 ≥8、光标移动有像素变化、
@@ -90,5 +91,7 @@ make pe-persist-test              # 构建 PERSIST.EXE 并跑 PE 掉电回环
   `pe_persist_test.py`（真实 PE/fhcrt stdio）双重守护；
   用户态写为"内存攒批、`fclose` 整文件落盘"模型，写流仅支持回到开头，
   暂不支持随机定位写；暂不支持子目录路径、长文件名、删除与重命名
-- Win32 原生 `CreateFileA/WriteFile` 文件句柄 API 尚未接入；当前 PE 写文件
-  走 msvcrt stdio（fhcrt），`WriteFile` 仍为控制台输出语义
+- Win32 文件 API 由 fhcrt 在用户态承接：`CreateFileA/WriteFile/ReadFile/
+  CloseHandle` 把文件句柄复用为 `FFILE` 缓冲，`CloseHandle` 时整文件落盘；
+  标准输出/Find 等内核小句柄与文件句柄按魔数分流。已存在文件仅支持截断
+  覆盖（`CREATE_ALWAYS`）或追加扩展（`OPEN_ALWAYS`），不支持随机定位改写
