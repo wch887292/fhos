@@ -17,3 +17,10 @@ downloads/
 
 # baremetal 自研内核构建产物
 baremetal/build/
+
+# Python 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
