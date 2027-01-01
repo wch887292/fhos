@@ -49,6 +49,20 @@ static const struct win_sym win_syms[] = {
     { "kernel32.dll", "FindNextFileA",       54u, WM_ARG2 },
     { "kernel32.dll", "FindClose",           55u, WM_ARG1 },
     { "kernel32.dll", "GetFileAttributesA",  56u, WM_ARG1 },
+
+    /* Stage1.8.9：user32/gdi32 最小子集，后端是内核帧缓冲系统调用。
+     * Windows x64 参数：GetDC(HWND) / CreateSolidBrush(COLORREF)
+     *   FillRect(HDC,const RECT*,HBRUSH) / SetTextColor(HDC,COLORREF)
+     *   SetBkMode(HDC,int) / TextOutA(HDC,x,y,str,len)（第5参长度忽略） */
+    { "user32.dll", "GetDC",               57u, WM_ARG1 },
+    { "user32.dll", "ReleaseDC",           58u, WM_ARG1 },
+    { "user32.dll", "FillRect",            60u, WM_ARG4 },
+    { "gdi32.dll",  "CreateSolidBrush",   59u, WM_ARG1 },
+    { "gdi32.dll",  "FillRect",           60u, WM_ARG4 },
+    { "gdi32.dll",  "SetTextColor",       61u, WM_ARG2 },
+    { "gdi32.dll",  "SetBkMode",          62u, WM_ARG2 },
+    { "gdi32.dll",  "TextOutA",           63u, WM_ARG4 },
+    { "gdi32.dll",  "SetBkColor",         64u, WM_ARG2 },
 };
 #define WIN_SYM_COUNT (sizeof(win_syms) / sizeof(win_syms[0]))
 
@@ -138,6 +152,18 @@ static u8 *w_emit_mov(u8 *p, u32 dst, u32 src)
 
 static u8 *w_emit_stub(u8 *p, u32 nr, u8 mode)
 {
+    int save_rdi = (mode == WM_ARG1 || mode == WM_ARG2 || mode == WM_ARG4);
+    int save_rsi = (mode == WM_ARG2 || mode == WM_ARG4);
+
+    /* Win64 ABI：RDI/RSI/RBX/RBP/R12-R15 是非易失寄存器。
+     * 我们的原生 syscall ABI 用 RDI/RSI 传参，下面的参数搬运会破坏
+     * RDI/RSI；普通 syscall 入口只能保存“搬运后”的值，无法替 Windows
+     * 调用方恢复。因此必须在用户桩里先压栈，返回后出栈。
+     * 曾因漏保存 RSI，导致编译器把复用的 IAT 函数指针放在 RSI 时，
+     * FillRect 返回后 RSI 变成 RECT 指针，下一条 call *%rsi 跳到栈上。 */
+    if (save_rsi) *p++ = 0x56;               /* push rsi */
+    if (save_rdi) *p++ = 0x57;               /* push rdi */
+
     switch (mode) {
     case WM_ARG4:
         p = w_emit_mov(p, 7, 1);       /* rdi = rcx  (hFile)      */
@@ -163,7 +189,14 @@ static u8 *w_emit_stub(u8 *p, u32 nr, u8 mode)
     *p++ = (u8)((nr >> 16) & 0xFF);
     *p++ = (u8)((nr >> 24) & 0xFF);
     *p++ = 0x0F; *p++ = 0x05;           /* syscall */
-    *p++ = (mode == WM_EXIT) ? 0xF4 : 0xC3;   /* hlt / ret */
+
+    if (mode != WM_EXIT) {
+        if (save_rdi) *p++ = 0x5F;       /* pop rdi */
+        if (save_rsi) *p++ = 0x5E;       /* pop rsi */
+        *p++ = 0xC3;                     /* ret */
+    } else {
+        *p++ = 0xF4;                     /* hlt：退出类调用不返回 */
+    }
     return p;
 }
 

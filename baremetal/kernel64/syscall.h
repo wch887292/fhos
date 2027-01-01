@@ -48,6 +48,18 @@
 #define SYS_W32_FINDCLOSE 55   /* rdi=句柄 -> 1 */
 #define SYS_W32_GETFILEATTR 56 /* rdi=文件名 -> 属性(0x10 目录/0x20 文件) / -1 不存在 */
 
+/* Stage1.8.9：user32/gdi32 接到内核线性帧缓冲（只由 win32 stub 调用） */
+#define SYS_GDI_GETDC        57 /* rdi=hWnd(忽略) -> 魔法 HDC=1，首次调用懒 modeset */
+#define SYS_GDI_RELEASEDC    58 /* rdi=hWnd,rsi=hdc -> 1 */
+#define SYS_GDI_CREATEBRUSH  59 /* rdi=COLORREF -> 编码画刷句柄 */
+#define SYS_GDI_FILLRECT     60 /* rdi=hdc,rsi=RECT*,rdx=HBRUSH -> 非0 */
+#define SYS_GDI_SETTEXTCOLOR 61 /* rdi=hdc,rsi=COLORREF -> 旧文字色 */
+#define SYS_GDI_SETBKMODE    62 /* rdi=hdc,rsi=mode(1 透明/2 不透明) -> 旧模式 */
+#define SYS_GDI_TEXTOUT      63 /* rdi=hdc,rsi=x,rdx=y,r10=字符串 -> 非0 */
+#define SYS_GDI_SETBKCOLOR   64 /* rdi=hdc,rsi=COLORREF -> 旧背景色 */
+
+void sys_gdi_reset(u32 pid);   /* 进程退出时清 GDI 状态 */
+
 void syscall_init(void);
 
 /* SYSCALL 指令不切换栈，进入内核前必须预置一个内核栈顶 */

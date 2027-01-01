@@ -13,6 +13,7 @@ Fhzfhos Stage1.1 结构验证器（离线，不需要虚拟机）
 import struct
 import sys
 import os
+import re
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fhrpc_client import (build_frame, FrameParser, CMD_PING, CMD_LOG, CMD_CMD,
@@ -927,6 +928,62 @@ def check_stage188(base):
           'strcmp(cmd, "gfx") == 0' in km and "gfx_test_screen()" in km)
 
 
+def check_stage189(base):
+    """Stage1.8.9：user32/gdi32 接到真实线性帧缓冲，并修复 Win64 桩 ABI"""
+    sc = _src(base, "kernel64/syscall.c")
+    sch = _src(base, "kernel64/syscall.h")
+    w32 = _src(base, "kernel64/win32.c")
+    um = _src(base, "kernel64/umsched.c")
+    pg = _src(base, "kernel64/paging64.c")
+    gui = _src(base, "tools/sample/gui189.c")
+
+    check("S1.8.9 GDI 系统调用号 57..64",
+          all(re.search(rf"#define\s+SYS_GDI_{name}\s+{nr}\b", sch)
+              for name, nr in [
+              ("GETDC", 57), ("RELEASEDC", 58), ("CREATEBRUSH", 59),
+              ("FILLRECT", 60), ("SETTEXTCOLOR", 61), ("SETBKMODE", 62),
+              ("TEXTOUT", 63), ("SETBKCOLOR", 64)]))
+    check("S1.8.9 GDI 分发表全部登记",
+          all(s in sc for s in [
+              "[SYS_GDI_GETDC]", "[SYS_GDI_RELEASEDC]", "[SYS_GDI_CREATEBRUSH]",
+              "[SYS_GDI_FILLRECT]", "[SYS_GDI_SETTEXTCOLOR]", "[SYS_GDI_SETBKMODE]",
+              "[SYS_GDI_TEXTOUT]", "[SYS_GDI_SETBKCOLOR]"]))
+    check("S1.8.9 FillRect 读 RECT 并调用真实 gfx_fill_rect",
+          "win32_uread(p->pml4, b, rc, sizeof(rc))" in sc and
+          "gfx_fill_rect(x, y, w, h, colorref_to_rgb(colorref))" in sc)
+    check("S1.8.9 TextOutA 读用户字符串并接 gfx_text",
+          "sc_read_str(p->pml4, d, text, sizeof(text))" in sc and
+          "gfx_text((s32)b, (s32)c, text, fg, bg)" in sc)
+    check("S1.8.9 COLORREF 按 0x00BBGGRR 转 RGB",
+          "c & 0xFF" in sc and "(c >> 8)" in sc and "(c >> 16)" in sc)
+    check("S1.8.9 画刷句柄高 8 位标记且不覆盖低 24 位颜色",
+          'GDI_BRUSH_MAGIC  0x47000000u' in sc and
+          "(u32)c & 0xFF000000u" in sc and "& 0x00FFFFFFu" in sc)
+    check("S1.8.9 进程退出回收 GDI 状态",
+          "void sys_gdi_reset(u32 pid)" in sc and "sys_gdi_reset(r->p->pid)" in um)
+
+    for sym in ["GetDC", "ReleaseDC", "FillRect"]:
+        check(f"S1.8.9 user32!{sym} 已接入", f'{{ "user32.dll", "{sym}"' in w32)
+    for sym in ["CreateSolidBrush", "SetTextColor", "SetBkMode", "TextOutA", "SetBkColor"]:
+        check(f"S1.8.9 gdi32!{sym} 已接入", f'{{ "gdi32.dll",  "{sym}"' in w32 or
+              f'{{ "gdi32.dll", "{sym}"' in w32)
+
+    check("S1.8.9 Win64 桩保存/恢复非易失 RDI/RSI",
+          "int save_rdi" in w32 and "int save_rsi" in w32 and
+          "/* push rsi */" in w32 and "/* pop rsi */" in w32 and
+          "/* push rdi */" in w32 and "/* pop rdi */" in w32)
+    check("S1.8.9 MMIO 映射不把进程 CR3 切回内核主表",
+          "paging_map_mmio" in pg and
+          "不能调用 paging_reload_cr3()" in pg and
+          '"movq %0, %%cr3"' in pg)
+
+    check("S1.8.9 GUI189 样例使用真实 GDI API",
+          all(s in gui for s in [
+              "GetDC(NULL)", "CreateSolidBrush", "FillRect", "SetTextColor",
+              "SetBkMode", "TextOutA", "ReleaseDC"]))
+    check("S1.8.9 GUI189 不依赖未实现的 lstrlenA", "lstrlenA" not in gui)
+
+
 def main():
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     check_elf(os.path.join(base, "build/boot32.elf"), False,
@@ -950,6 +1007,7 @@ def main():
         "paging_map_user", "paging_reload_cr3",
         "sched_set_enabled", "syscall_set_kernel_stack",
         "pci_find_vga", "gfx_init", "gfx_fill_rect", "gfx_text",
+        "sys_gdi_reset",
     ], "kernel64")
     check_image(os.path.join(base, "build/fhos.img"))
     check_protocol()
@@ -962,10 +1020,11 @@ def main():
     check_stage181(base)
     check_stage182(base)
     check_stage188(base)
+    check_stage189(base)
     check_hosttests(base)
 
     print("=" * 62)
-    print("Fhzfhos Stage1.8.8 验证（线性帧缓冲 + 绘图图元；含历史阶段回归）")
+    print("Fhzfhos Stage1.8.9 验证（user32/gdi32 接真实帧缓冲；含历史阶段回归）")
     print("=" * 62)
     passed = 0
     for name, ok, detail in results:

@@ -112,7 +112,18 @@ int paging_map_mmio(u64 phys, u64 len)
         if (map_2m(p, p, PG_P | PG_RW) != 0) return -2;
     }
 
-    paging_reload_cr3();
+    /* 不能调用 paging_reload_cr3()：那会无条件切回静态 kernel_pml4。
+     * 驱动可能在用户进程的系统调用里首次映射 MMIO（如 gfx_init），
+     * 一旦把 CR3 换成内核根表，SYSRET 后 ring3 仍用内核 CR3，用户
+     * stub/栈全部缺页。这里只刷新当前 CR3 的 TLB；内核低半区 PD 由
+     * 所有进程的 PML4[0] 共享，新表项对当前进程和未来进程都可见。 */
+#ifndef FHOS_HOST_TEST
+    {
+        u64 cur_cr3;
+        __asm__ volatile("movq %%cr3, %0" : "=r"(cur_cr3));
+        __asm__ volatile("movq %0, %%cr3" : : "r"(cur_cr3) : "memory");
+    }
+#endif
     return 0;
 }
 

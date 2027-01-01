@@ -113,6 +113,11 @@ static void kuser_fault(struct regs *r)
     u32 n = (u32)r->int_no & 31;
 
     __asm__ volatile("movq %%cr2, %0" : "=r"(cr2));
+    klog("USER FAULT vec=%u err=0x%x rip=0x%x%08x cr2=0x%x%08x rsp=0x%x%08x",
+         n, (u32)r->err_code,
+         (u32)(r->rip >> 32), (u32)r->rip,
+         (u32)(cr2 >> 32), (u32)cr2,
+         (u32)(r->rsp >> 32), (u32)r->rsp);
 
     console_set_color(0x0E, 0x00);
     console_printf("\n*** USER FAULT (isolated): %s\n", exception_names[n]);

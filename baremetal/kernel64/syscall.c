@@ -11,6 +11,7 @@
 #include "thread.h"
 #include "usermode.h"
 #include "vfs.h"
+#include "gfx.h"
 
 extern void syscall_entry(void);
 
@@ -541,6 +542,173 @@ void win32_find_reset(u32 pid)
         if (g_find[i].used && g_find[i].pid == pid) g_find[i].used = 0;
 }
 
+/* ============================================================
+ * Stage1.8.9：最小 GDI/USER32 后端
+ *
+ * 不做窗口管理器：HDC 直接对应内核线性帧缓冲这一块“主画布”，
+ * 画刷句柄里编码 COLORREF，TextOut 走内核 8x16 点阵字库。
+ * COLORREF 是 0x00BBGGRR，而 gfx 用 0x00RRGGBB，边界处交换 R/B。
+ * ============================================================ */
+
+#define GDI_HDC_MAGIC    1u
+#define GDI_BRUSH_MAGIC  0x47000000u   /* 高 8 位 'G'；低 24 位必须留给 COLORREF */
+#define GDI_TEXT_MAX     256u
+#define GDI_BK_TRANSPARENT 1
+#define GDI_BK_OPAQUE      2
+
+struct gdi_state {
+    u32 pid;
+    u32 text_color;    /* 存 Windows COLORREF */
+    u32 bk_color;
+    u32 bk_mode;
+};
+static struct gdi_state g_gdi = {
+    0, 0x00000000u, 0x00FFFFFFu, GDI_BK_OPAQUE
+};
+
+static u32 colorref_to_rgb(u32 c)
+{
+    u32 r = c & 0xFFu;
+    u32 g = (c >> 8) & 0xFFu;
+    u32 b = (c >> 16) & 0xFFu;
+    return (r << 16) | (g << 8) | b;
+}
+
+/* 每个 PE 进程首次调 GDI 时恢复一套干净的 DC 文字状态。 */
+static void gdi_attach(struct process *p)
+{
+    u32 pid = p ? p->pid : 0;
+    if (g_gdi.pid != pid) {
+        g_gdi.pid = pid;
+        g_gdi.text_color = 0x00000000u;
+        g_gdi.bk_color   = 0x00FFFFFFu;
+        g_gdi.bk_mode    = GDI_BK_OPAQUE;
+    }
+    if (!gfx_ready())
+        gfx_init();          /* 懒 modeset：第一个 GUI 调用才离开文本模式 */
+}
+
+void sys_gdi_reset(u32 pid)
+{
+    if (g_gdi.pid == pid)
+        g_gdi.pid = 0;
+}
+
+static u64 nt_gdi_getdc(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    struct process *p = proc_current();
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    if (!p) return 0;
+    gdi_attach(p);
+    return GDI_HDC_MAGIC;
+}
+
+static u64 nt_gdi_releasedc(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    return 1;
+}
+
+static u64 nt_gdi_createbrush(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)b; (void)c; (void)d; (void)e;
+    /* 低 24 位保留 COLORREF，高 16 位打标记，FillRect 时辨认。 */
+    return (u64)(GDI_BRUSH_MAGIC | ((u32)a & 0x00FFFFFFu));
+}
+
+static u64 nt_gdi_fillrect(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    struct process *p = proc_current();
+    s32 rc[4];
+    s32 x, y, w, h;
+    u32 colorref;
+
+    (void)d; (void)e;
+    if (!p || !p->pml4 || a != GDI_HDC_MAGIC || b == 0) {
+        klog("gdi: FillRect reject p=%d hdc=0x%x rect=0x%x", !!p, (u32)a, (u32)b);
+        return 0;
+    }
+    gdi_attach(p);
+
+    if (win32_uread(p->pml4, b, rc, sizeof(rc)) != 0) {
+        klog("gdi: FillRect bad RECT ptr=0x%x", (u32)b);
+        return 0;
+    }
+    x = rc[0]; y = rc[1];
+    w = rc[2] - rc[0];
+    h = rc[3] - rc[1];
+    if (w <= 0 || h <= 0) return 1;
+
+    if (((u32)c & 0xFF000000u) == GDI_BRUSH_MAGIC)
+        colorref = (u32)c & 0x00FFFFFFu;
+    else
+        colorref = 0x00C0C0C0u;       /* 无法识别的画刷用灰，不假装成功 */
+
+    gfx_fill_rect(x, y, w, h, colorref_to_rgb(colorref));
+    return 1;
+}
+
+static u64 nt_gdi_settextcolor(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    struct process *p = proc_current();
+    u32 old;
+    (void)c; (void)d; (void)e;
+    if (!p || a != GDI_HDC_MAGIC) return 0xFFFFFFFFu;
+    gdi_attach(p);
+    old = g_gdi.text_color;
+    g_gdi.text_color = (u32)b & 0x00FFFFFFu;
+    return old;
+}
+
+static u64 nt_gdi_setbkcolor(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    struct process *p = proc_current();
+    u32 old;
+    (void)c; (void)d; (void)e;
+    if (!p || a != GDI_HDC_MAGIC) return 0xFFFFFFFFu;
+    gdi_attach(p);
+    old = g_gdi.bk_color;
+    g_gdi.bk_color = (u32)b & 0x00FFFFFFu;
+    return old;
+}
+
+static u64 nt_gdi_setbkmode(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    struct process *p = proc_current();
+    u32 old;
+    (void)c; (void)d; (void)e;
+    if (!p || a != GDI_HDC_MAGIC) return 0;
+    gdi_attach(p);
+    old = g_gdi.bk_mode;
+    g_gdi.bk_mode = ((u32)b == GDI_BK_TRANSPARENT)
+                  ? GDI_BK_TRANSPARENT : GDI_BK_OPAQUE;
+    return old;
+}
+
+static u64 nt_gdi_textout(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    struct process *p = proc_current();
+    char text[GDI_TEXT_MAX];
+    u32 fg, bg;
+
+    (void)e;
+    if (!p || !p->pml4 || a != GDI_HDC_MAGIC || d == 0) return 0;
+    gdi_attach(p);
+
+    /* TextOutA 的 cchText 可能是精确长度，但字符串字面量都带 NUL；
+     * 这里按 NUL 拷贝并截断到上限，足够当前 ABI 子集。 */
+    if (sc_read_str(p->pml4, d, text, sizeof(text)) != 0) return 0;
+
+    fg = colorref_to_rgb(g_gdi.text_color);
+    if (g_gdi.bk_mode == GDI_BK_TRANSPARENT)
+        bg = GFX_TRANSPARENT;
+    else
+        bg = colorref_to_rgb(g_gdi.bk_color);
+
+    gfx_text((s32)b, (s32)c, text, fg, bg);
+    return 1;
+}
+
 static u64 nt_fc_write(u64 a, u64 b, u64 c, u64 d, u64 e)
 {
     struct process *p = proc_current();
@@ -652,6 +820,14 @@ static sys_fn sys_table[] = {
     [SYS_W32_FINDNEXT]     = nt_w32_findnext,
     [SYS_W32_FINDCLOSE]    = nt_w32_findclose,
     [SYS_W32_GETFILEATTR]  = nt_w32_getfileattr,
+    [SYS_GDI_GETDC]        = nt_gdi_getdc,
+    [SYS_GDI_RELEASEDC]    = nt_gdi_releasedc,
+    [SYS_GDI_CREATEBRUSH]  = nt_gdi_createbrush,
+    [SYS_GDI_FILLRECT]     = nt_gdi_fillrect,
+    [SYS_GDI_SETTEXTCOLOR] = nt_gdi_settextcolor,
+    [SYS_GDI_SETBKMODE]    = nt_gdi_setbkmode,
+    [SYS_GDI_TEXTOUT]      = nt_gdi_textout,
+    [SYS_GDI_SETBKCOLOR]   = nt_gdi_setbkcolor,
 };
 
 #define SYS_COUNT (sizeof(sys_table) / sizeof(sys_table[0]))
