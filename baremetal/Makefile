@@ -184,6 +184,11 @@ $(BUILD):
 check: $(BUILD)/fhos.img $(PE_EXE)
 	$(PYTHON) tools/verify.py
 
+# 写盘持久化掉电回环（需要 qemu-system-x86_64，不进默认 check/CI）
+.PHONY: persist-test
+persist-test: $(BUILD)/fhos.img
+	$(PYTHON) tools/persist_test.py --img $(BUILD)/fhos.img
+
 clean:
 	rm -rf $(BUILD)
 # 6MB 映像的同一份代码：验证"映像可以超过 2MB"（Stage1.8.2）

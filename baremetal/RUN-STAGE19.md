@@ -56,16 +56,25 @@ bootargs 回显 BOOT.CFG 内容与解析结果
 
 ```bash
 python3 tools/qdesk.py            # 无头启动 + 注入鼠标/键盘 + 两张截图比对
-python3 tools/verify.py           # 313 项离线静态/结构校验
+python3 tools/persist_test.py     # 写盘掉电回环：两次启动中间 SIGKILL（需 QEMU）
+python3 tools/verify.py           # 319 项离线静态/结构校验
 make check                        # 同上（含宿主单元测试）
+make persist-test                 # 等价于 persist_test.py（需 qemu-system-x86_64）
 ```
 
 `qdesk.py` 判定条件：串口出现 `WM READY`、首帧颜色数 ≥8、光标移动有像素变化、
 拖动后画面变化 >1%、`wm: drag start/end` 与 `F5/F2` 日志齐全、全程无异常。
+
+`persist_test.py` 会生成带 `persist=1` 的测试数据盘：首次启动由内核自检
+写入并追加 `PTEST.TXT`、即时回读，随后直接 `SIGKILL` QEMU 模拟掉电；
+第二次启动校验数据仍在（串口 `PERSIST WRITE_OK` / `PERSIST REBOOT_OK`），
+并在宿主侧复核镜像字节。该测试依赖真实 AHCI/FLUSH，不进默认 `make check`。
 
 ## 6. 已知边界
 
 - 无窗口缩放/最小化/关闭语义（右上角方块只是视觉标记）
 - 无控件、无裁剪区域、无子窗口
 - 8x16 字库只有 ASCII，中文显示为 `?`
-- 文件系统仍是只读根目录 + 8.3 短名的 FAT32 子集
+- 文件系统为根目录单层 8.3 短名 FAT32；已支持新建/覆盖/真追加写与
+  `FLUSH CACHE EXT`，掉电持久性由 `persist_test.py` 守护；
+  暂不支持子目录路径、长文件名、删除与重命名

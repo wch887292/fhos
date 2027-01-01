@@ -1076,6 +1076,42 @@ def check_stage19(base):
           "mouse_move" in qd and "screendump" in qd)
 
 
+def check_persist_roundtrip(base):
+    """写盘持久化掉电回环：内核自检钩子 + QEMU 两次启动编排脚本。
+
+    动态回环由 tools/persist_test.py 在装有 QEMU 的机器上执行；
+    这里只做离线存在性/接线守护，避免钩子或脚本被误删而 CI 无感知。
+    """
+    def read(rel):
+        p = os.path.join(base, rel)
+        if not os.path.exists(p):
+            return ""
+        with open(p, encoding="utf-8") as f:
+            return f.read()
+
+    km = read("kernel64/kmain64.c")
+    mk = read("Makefile")
+    pt = read("tools/persist_test.py")
+    doc = read("RUN-STAGE19.md")
+
+    check("S1.10 内核提供 persist=1 掉电自检开关",
+          "boot_persist" in km and 'cfg_flag("persist"' in km and
+          "run_persist_selftest();" in km)
+    check("S1.10 自检覆盖新建写与真追加",
+          "fat32_write_file(PTEST_NAME" in km and
+          "fat32_append_file(PTEST_NAME" in km)
+    check("S1.10 自检输出首次/重启/失败判定标记",
+          "PERSIST WRITE_OK" in km and "PERSIST REBOOT_OK" in km and
+          "PERSIST FAIL" in km)
+    check("S1.10 掉电测试脚本强杀进程模拟断电并校验重启",
+          bool(pt) and "PERSIST REBOOT_OK" in pt and
+          "SIGKILL" in pt and "start_new_session=True" in pt)
+    check("S1.10 Makefile 提供 persist-test 目标",
+          "persist-test:" in mk and "tools/persist_test.py" in mk)
+    check("S1.10 运行文档说明持久化测试与文件系统边界",
+          "persist_test.py" in doc and "FLUSH CACHE" in doc)
+
+
 def main():
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     check_elf(os.path.join(base, "build/boot32.elf"), False,
@@ -1114,6 +1150,7 @@ def main():
     check_stage188(base)
     check_stage189(base)
     check_stage19(base)
+    check_persist_roundtrip(base)
     check_hosttests(base)
 
     print("=" * 62)

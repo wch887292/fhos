@@ -23,6 +23,7 @@ static u32  cmd_len = 0;
 static char boot_cfg_text[BOOT_CFG_MAX + 1];
 static int  boot_gui  = 0;
 static int  boot_mouse = 1;
+static int  boot_persist = 0;   /* BOOT.CFG persist=1：跑写盘掉电自检 */
 
 void klog(const char *fmt, ...)
 {
@@ -299,6 +300,104 @@ static int cfg_flag(const char *key, int def)
     return def;
 }
 
+/* ============================================================
+ * 写盘持久化 / 掉电自检（仅 BOOT.CFG: persist=1 触发）
+ *
+ * 由 tools/persist_test.py 编排两次 QEMU，第二次直接 SIGKILL 模拟掉电：
+ *   首次（PTEST.TXT 不存在）：write 首段 + append 次段，立刻回读比对；
+ *   重启后（文件已存在）    ：只读回比对，证明 FAT 链 / 目录项 /
+ *                            双 FAT / FLUSH CACHE 真的跨重启保留。
+ * 结论统一走 klog（COM1），无头脚本据此判定，不依赖 VGA 截图。
+ * ============================================================ */
+#define PTEST_NAME "PTEST.TXT"
+#define PTEST_SEG1 "FHZFHOS-PERSIST-SEG1-0123456789\n"
+#define PTEST_SEG2 "FHZFHOS-PERSIST-SEG2-ABCDEFGHIJ\n"
+#define PTEST_EXPECT (PTEST_SEG1 PTEST_SEG2)
+#define PTEST_BUF_MAX 256
+
+static u32 ptest_fnv1a(const u8 *p, u32 n)
+{
+    u32 h = 0x811C9DC5u;
+    while (n--) {
+        h ^= *p++;
+        h *= 0x01000193u;
+    }
+    return h;
+}
+
+/* 不用 memcmp：避免依赖项差异，逐字节比较定长缓冲 */
+static int ptest_eq(const char *a, const char *b, u32 n)
+{
+    u32 i;
+    for (i = 0; i < n; i++)
+        if (a[i] != b[i]) return 0;
+    return 1;
+}
+
+static void run_persist_selftest(void)
+{
+    static char rbuf[PTEST_BUF_MAX];
+    struct vnode vn;
+    const u32 exp_len = (u32)strlen(PTEST_EXPECT);
+    const u32 exp_crc = ptest_fnv1a((const u8 *)PTEST_EXPECT, exp_len);
+    u32 got;
+
+    if (!fat32_mounted()) {
+        klog("PERSIST FAIL reason=no-fat32");
+        return;
+    }
+
+    /* ---- 重启后分支：文件必须已存在且内容完整 ---- */
+    if (fat32_lookup(fat32_root_cluster(), PTEST_NAME, &vn) == 0) {
+        memset(rbuf, 0, sizeof(rbuf));
+        got = fat32_read(&vn, 0, rbuf, exp_len + 1);
+        if (vn.size != exp_len || got != exp_len ||
+            !ptest_eq(rbuf, PTEST_EXPECT, exp_len)) {
+            klog("PERSIST FAIL phase=reboot size=%u got=%u exp=%u "
+                 "crc=%08x expcrc=%08x",
+                 (u32)vn.size, got, exp_len,
+                 ptest_fnv1a((const u8 *)rbuf, got), exp_crc);
+            return;
+        }
+        klog("PERSIST REBOOT_OK size=%u crc=%08x", got, exp_crc);
+        return;
+    }
+
+    /* ---- 首次分支：新建覆盖写 + 真追加，然后即时回读 ---- */
+    {
+        int w1, w2;
+        klog("PERSIST phase=write");
+        w1 = fat32_write_file(PTEST_NAME,
+                              (const u8 *)PTEST_SEG1,
+                              (u32)strlen(PTEST_SEG1));
+        w2 = fat32_append_file(PTEST_NAME,
+                               (const u8 *)PTEST_SEG2,
+                               (u32)strlen(PTEST_SEG2));
+        if (w1 != 0 || w2 != 0) {
+            klog("PERSIST FAIL phase=write rc1=%d rc2=%d", w1, w2);
+            return;
+        }
+    }
+
+    if (fat32_lookup(fat32_root_cluster(), PTEST_NAME, &vn) != 0) {
+        klog("PERSIST FAIL reason=lookup-after-write");
+        return;
+    }
+
+    memset(rbuf, 0, sizeof(rbuf));
+    got = fat32_read(&vn, 0, rbuf, exp_len + 1);
+    if (vn.size != exp_len || got != exp_len ||
+        !ptest_eq(rbuf, PTEST_EXPECT, exp_len)) {
+        klog("PERSIST FAIL phase=immediate size=%u got=%u exp=%u "
+             "crc=%08x expcrc=%08x",
+             (u32)vn.size, got, exp_len,
+             ptest_fnv1a((const u8 *)rbuf, got), exp_crc);
+        return;
+    }
+
+    klog("PERSIST WRITE_OK size=%u crc=%08x", got, exp_crc);
+}
+
 void kmain64(void)
 {
     console_init();
@@ -367,6 +466,7 @@ void kmain64(void)
     load_boot_cfg();
     boot_gui   = cfg_flag("gui",   0);
     boot_mouse = cfg_flag("mouse", 1);
+    boot_persist = cfg_flag("persist", 0);
     if (boot_cfg_text[0])
         klog("boot: BOOT.CFG found (%u bytes) gui=%d mouse=%d",
              (u32)strlen(boot_cfg_text), boot_gui, boot_mouse);
@@ -375,6 +475,10 @@ void kmain64(void)
 
     sti();
     klog("interrupts enabled - system running in long mode");
+
+    /* 掉电持久化自检（测试数据盘 BOOT.CFG 显式打开，正常盘不触发） */
+    if (boot_persist)
+        run_persist_selftest();
 
     if (boot_gui) {
         int rc = gfx_init();
