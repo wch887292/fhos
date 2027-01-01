@@ -61,13 +61,14 @@ KERNEL64_S := kernel64/entry64.S kernel64/isr64.S kernel64/context.S \
                kernel64/syscall_entry.S kernel64/usermode_enter.S
 KERNEL64_C := kernel64/kmain64.c kernel64/console.c kernel64/serial.c \
               kernel64/string.c kernel64/gdt.c kernel64/idt.c \
-              kernel64/pic.c kernel64/pit.c kernel64/keyboard.c \
+              kernel64/pic.c kernel64/pit.c kernel64/keyboard.c kernel64/mouse.c \
               kernel64/pmm.c kernel64/paging64.c kernel64/thread.c \
               kernel64/proc.c \
               kernel64/pci.c kernel64/ahci.c \
               kernel64/blk.c kernel64/fat32.c kernel64/vfs.c \
               kernel64/fhrpc.c kernel64/syscall.c kernel64/usermode.c \
               kernel64/umsched.c kernel64/pe.c kernel64/win32.c \
+              kernel64/wm.c \
               kernel64/gfx.c
 KERNEL64_OBJS := $(patsubst %.S,$(BUILD)/%.o,$(KERNEL64_S)) \
                  $(patsubst %.c,$(BUILD)/%.o,$(KERNEL64_C)) \

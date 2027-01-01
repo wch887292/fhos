@@ -402,3 +402,13 @@ void sched_init(void)
     thread_create(kern, idle_thread, "idle");
     active_cr3 = paging_kernel_pml4();
 }
+
+/* Stage1.9：给窗口管理器显示的任务数统计（存活线程） */
+u32 sched_thread_count(void)
+{
+    u32 i, n = 0;
+    for (i = 0; i < MAX_THREADS; i++) {
+        if (thread_pool[i].name[0] && thread_pool[i].state != THREAD_DEAD) n++;
+    }
+    return n;
+}

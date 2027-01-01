@@ -984,6 +984,98 @@ def check_stage189(base):
     check("S1.8.9 GUI189 不依赖未实现的 lstrlenA", "lstrlenA" not in gui)
 
 
+def check_stage19(base):
+    """Stage1.9：窗口管理器 + PS/2 鼠标 + 键盘事件 + 状态/日志面板 + 启动参数"""
+    mh = _src(base, "kernel64/mouse.h")
+    mc = _src(base, "kernel64/mouse.c")
+    kh = _src(base, "kernel64/keyboard.h")
+    kc = _src(base, "kernel64/keyboard.c")
+    wmh = _src(base, "kernel64/wm.h")
+    wmc = _src(base, "kernel64/wm.c")
+    idtc = _src(base, "kernel64/idt.c")
+    picc = _src(base, "kernel64/pic.c")
+    km = _src(base, "kernel64/kmain64.c")
+    th = _src(base, "kernel64/thread.c")
+    mk = open(os.path.join(base, "Makefile"), encoding="utf-8").read()
+    qd = open(os.path.join(base, "tools/qdesk.py"), encoding="utf-8").read()
+
+    check("S1.9 鼠标驱动接口齐备",
+          all(t in mh for t in ["mouse_init", "mouse_on_irq", "mouse_x",
+                                "mouse_y", "mouse_buttons", "mouse_set_pos"]))
+    check("S1.9 8042 使能辅助端口并打开 IRQ12",
+          "0xA8" in mc and "0x20" in mc and "0x60" in mc and
+          "cfg |=  0x02" in mc and "~0x20" in mc)
+    check("S1.9 鼠标走 0xF4 使能上报并校验 ACK",
+          "0xF6" in mc and "0xF4" in mc and "0xFA" in mc)
+    check("S1.9 三字节包按 bit3 同步位对齐",
+          "(b & 0x08)" in mc and "pkt_pos == 0" in mc and "(b0 & 0x08)" in mc)
+    check("S1.9 位移做 9 位符号扩展且 Y 取反",
+          "(s32)(b0 << 4) & 0x100" in mc and
+          "(s32)(b0 << 3) & 0x100" in mc and
+          "mouse_pos_y - dy" in mc)
+    check("S1.9 图形模式未开时光标不被钳死在 (0,0)",
+          "gfx_ready() && gfx_width()" in mc and "GFX_W - 1" in mc)
+    check("S1.9 PIC 开放 IRQ12（从片 0xEF）与级联 IRQ2（主片 0xE8）",
+          "outb(PIC1_DATA, 0xE8)" in picc and "outb(PIC2_DATA, 0xEF)" in picc)
+    check("S1.9 向量 44 分发到 mouse_on_irq",
+          "n == 44" in idtc and "mouse_on_irq()" in idtc)
+
+    check("S1.9 键盘事件结构含按下/松开与修饰键",
+          "struct kbd_event" in kh and "u8   pressed;" in kh and
+          "u8   shift;" in kh and "char ch;" in kh)
+    check("S1.9 键盘宽松/按下都入事件队列",
+          "int down = (sc & 0x80) ? 0 : 1;" in kc and
+          "kbd_push_event(code, down, c)" in kc and
+          "keyboard_poll_event" in kc)
+
+    check("S1.9 WM 对外接口齐备",
+          all(t in wmh for t in ["wm_init", "wm_run", "wm_poll", "wm_redraw",
+                                 "wm_log_line", "wm_status_text"]))
+    check("S1.9 WM 建立三个窗口（状态/日志/路线）",
+          "WM_WIN_STATUS" in wmc and "WM_WIN_LOG" in wmc and
+          "WM_WIN_ROADMAP" in wmc and "windows=%d" in wmc)
+    check("S1.9 状态窗口覆盖 CPU/内存/磁盘/任务/鼠标/WM 六类指标",
+          all(t in wmc for t in ['"CPU   :', '"MEM   :', '"DISK  :',
+                                 '"TASK  :', '"MOUSE :', '"WM    :']))
+    check("S1.9 窗口支持标题栏拖动与 Z 序置顶",
+          "drag_active" in wmc and "drag_dx" in wmc and
+          "focus_raise" in wmc and "order_add(idx)" in wmc)
+    check("S1.9 光标保存/恢复背景，移动不全屏重绘",
+          "cursor_restore()" in wmc and "cursor_draw()" in wmc and
+          "cur_px[y][x] = gfx_get_pixel" in wmc)
+    check("S1.9 任务栏随状态刷新一起更新",
+          "draw_taskbar();" in wmc and "last_status_tick" in wmc)
+    check("S1.9 键盘 F1/F2/F3/F5/Tab/方向键均有处理",
+          all(t in wmc for t in ["case 0x3B", "case 0x3C", "case 0x3D",
+                                 "case 0x3F", "case 0x0F", "case 0x48"]))
+    check("S1.9 日志环形缓冲 + klog 喂入",
+          "WM_LOG_LINES" in wmc and "log_head = (log_head + 1) % WM_LOG_LINES" in wmc
+          and "wm_log_line(buf)" in km)
+    check("S1.9 未初始化行不再画栈垃圾（按返回行数绘制）",
+          "static int status_lines" in wmc and "int n = status_lines(lines, 10);" in wmc
+          and "int n = roadmap_lines(lines, 10);" in wmc)
+    check("S1.9 路线窗口不出现中文字模乱码",
+          "current" in wmc and "<== current" in wmc)
+
+    check("S1.9 启动参数读 FAT32 根目录 BOOT.CFG",
+          "BOOT.CFG" in km and "fat32_lookup(fat32_root_cluster(), \"BOOT.CFG\"" in km
+          and "cfg_flag" in km)
+    check("S1.9 gui=1 时自动进入桌面",
+          "boot_gui" in km and "if (boot_gui)" in km and "wm_run();" in km)
+    check("S1.9 控制台新增 desk / wm / bootargs 命令",
+          '"desk"' in km and '"gui"' in km and '"wm"' in km and '"bootargs"' in km)
+    check("S1.9 鼠标在内核早期初始化并打日志",
+          "mouse: PS/2 device ready (IRQ12 armed)" in km)
+    check("S1.9 存活线程计数接入状态面板",
+          "sched_thread_count" in th and "sched_thread_count()" in wmc)
+
+    check("S1.9 构建脚本纳入 mouse.c/wm.c",
+          "kernel64/mouse.c" in mk and "kernel64/wm.c" in mk)
+    check("S1.9 提供 QEMU 桌面自动化验证脚本",
+          "WM READY" in qd and "wm: drag start" in qd and
+          "mouse_move" in qd and "screendump" in qd)
+
+
 def main():
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     check_elf(os.path.join(base, "build/boot32.elf"), False,
@@ -1021,10 +1113,11 @@ def main():
     check_stage182(base)
     check_stage188(base)
     check_stage189(base)
+    check_stage19(base)
     check_hosttests(base)
 
     print("=" * 62)
-    print("Fhzfhos Stage1.8.9 验证（user32/gdi32 接真实帧缓冲；含历史阶段回归）")
+    print("Fhzfhos Stage1.9 验证（桌面/鼠标/键盘事件/状态面板；含历史阶段回归）")
     print("=" * 62)
     passed = 0
     for name, ok, detail in results:

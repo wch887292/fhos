@@ -58,6 +58,9 @@ void sched_resync_main(void);
 
 void schedule(void);
 void thread_exit(void) __attribute__((noreturn));
+
+/* Stage1.9：存活线程数，供窗口管理器的状态面板显示 */
+u32  sched_thread_count(void);
 struct thread *current_thread(void);
 
 /* 硬约束：context.S 假定 rsp 在偏移 0。编译器若改了布局，这里直接报错。 */

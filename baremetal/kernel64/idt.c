@@ -1,4 +1,5 @@
 #include "kernel.h"
+#include "mouse.h"
 #include "syscall.h"
 #include "thread.h"
 #include "proc.h"
@@ -191,6 +192,7 @@ void interrupt_handler(struct regs *r)
         return;
     }
     else if (n == 33) keyboard_on_irq();
+    else if (n == 44) mouse_on_irq();   /* Stage1.9：IRQ12 PS/2 鼠标 */
     else if (n == 36) fhrpc_on_serial_irq();
     else if (n == 128) {
         /* int 0x80 系统调用：rax=调用号，rdi/rsi/rdx/r10/r8=参数 */

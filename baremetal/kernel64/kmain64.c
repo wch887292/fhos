@@ -5,6 +5,8 @@
 #include "usermode.h"
 #include "umsched.h"
 #include "gfx.h"
+#include "wm.h"
+#include "mouse.h"
 
 /* ============================================================
  * Fhzfhos kernel64 主流程
@@ -15,6 +17,12 @@
 
 static char cmd_line[CMD_LINE_MAX];
 static u32  cmd_len = 0;
+
+/* ---- Stage1.9 启动参数（FAT32 根目录 BOOT.CFG，key=value 每行一条） ---- */
+#define BOOT_CFG_MAX 160
+static char boot_cfg_text[BOOT_CFG_MAX + 1];
+static int  boot_gui  = 0;
+static int  boot_mouse = 1;
 
 void klog(const char *fmt, ...)
 {
@@ -33,7 +41,10 @@ void klog(const char *fmt, ...)
     console_printf("%s\n", buf);
     serial_puts(buf);
     serial_puts("\r\n");
-    if (n > 0) fhrpc_log(buf);
+    if (n > 0) {
+        fhrpc_log(buf);
+        wm_log_line(buf);       /* Stage1.9：图形日志面板 */
+    }
 }
 
 static void print_banner(void)
@@ -95,6 +106,9 @@ static void do_command(const char *cmd)
         console_puts("  write <NAME> <TEXT> - create/overwrite a file, flushed to disk\n");
         console_puts("  cat <NAME> - dump a file from the mounted volume\n");
         console_puts("  gfx   - switch to linear framebuffer and draw test screen\n");
+        console_puts("  desk  - enter Stage1.9 desktop (windows + mouse + keyboard events)\n");
+        console_puts("  wm    - print window-manager counters\n");
+        console_puts("  bootargs - show BOOT.CFG content and resolved switches\n");
     } else if (strcmp(cmd, "user") == 0) {
         int rc;
         console_puts("launching ring3 user program...\n");
@@ -183,6 +197,27 @@ static void do_command(const char *cmd)
         console_printf("CPU vendor: %s\n", vendor);
     } else if (strcmp(cmd, "clear") == 0) {
         console_clear();
+    } else if (strcmp(cmd, "desk") == 0 || strcmp(cmd, "gui") == 0) {
+        /* Stage1.9：进入桌面（图形模式 + 窗口管理器 + 鼠标 + 事件循环） */
+        int rc = gfx_init();
+        if (rc != 0) { console_printf("desk: gfx init failed %d\n", rc); return; }
+        if (!mouse_ready()) {
+            int mrc = mouse_init();
+            if (mrc == 0) klog("mouse: PS/2 up (IRQ12), cursor at centre");
+            else         klog("mouse: init failed rc=%d (keyboard-only)", mrc);
+        }
+        wm_init();
+        console_puts("entering desktop; serial log continues, VGA text console hidden\n");
+        wm_run();                      /* 正常不返回 */
+    } else if (strcmp(cmd, "wm") == 0) {
+        char b[160];
+        wm_status_text(b, sizeof(b));
+        console_printf("%s\n", b);
+    } else if (strcmp(cmd, "bootargs") == 0) {
+        console_printf("BOOT.CFG (%u bytes): %s\n",
+                       (u32)strlen(boot_cfg_text),
+                       boot_cfg_text[0] ? boot_cfg_text : "(none)");
+        console_printf("resolved: gui=%d mouse=%d\n", boot_gui, boot_mouse);
     } else if (strcmp(cmd, "gfx") == 0) {
         int rc = gfx_init();
         if (rc == 0) {
@@ -223,6 +258,47 @@ static void handle_key(char c)
     }
 }
 
+/* 在 FAT32 根目录找 BOOT.CFG 并读进内存；没有则保持控制台模式 */
+static void load_boot_cfg(void)
+{
+    struct vnode node;
+    u32 len;
+    char *p;
+
+    boot_cfg_text[0] = 0;
+    if (!fat32_mounted()) return;
+    if (fat32_lookup(fat32_root_cluster(), "BOOT.CFG", &node) != 0) return;
+    if (node.type != VNODE_FILE || node.size == 0) return;
+
+    len = fat32_read(&node, 0, boot_cfg_text, BOOT_CFG_MAX);
+    if (len > BOOT_CFG_MAX) len = BOOT_CFG_MAX;
+    boot_cfg_text[len] = 0;
+
+    /* 去掉换行，便于串口一行显示 */
+    for (p = boot_cfg_text; *p; p++)
+        if (*p == '\r' || *p == '\n') *p = ';';
+}
+
+/* 极简 key=value 解析：找 "key=" 后紧跟数字 */
+static int cfg_flag(const char *key, int def)
+{
+    const char *p = boot_cfg_text;
+    u32 klen = (u32)strlen(key);
+
+    while (*p) {
+        while (*p == ';' || *p == ' ' || *p == '\t') p++;
+        if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            const char *v = p + klen + 1;
+            while (*v == ' ') v++;
+            if (*v == '1' || *v == 'y' || *v == 'Y' || *v == 't' || *v == 'T') return 1;
+            if (*v == '0' || *v == 'n' || *v == 'N' || *v == 'f' || *v == 'F') return 0;
+            return def;
+        }
+        while (*p && *p != ';' && *p != '\n') p++;
+    }
+    return def;
+}
+
 void kmain64(void)
 {
     console_init();
@@ -243,6 +319,13 @@ void kmain64(void)
 
     keyboard_init();
     klog("PS/2 keyboard ready");
+
+    /* Stage1.9：鼠标在进图形模式前初始化（8042 与显示模式无关） */
+    {
+        int mrc = mouse_init();
+        if (mrc == 0) klog("mouse: PS/2 device ready (IRQ12 armed)");
+        else          klog("mouse: not detected (rc=%d), keyboard-only", mrc);
+    }
 
     pmm_init(0x5000);
     pmm_dump_console();
@@ -281,8 +364,28 @@ void kmain64(void)
     fhrpc_init();
     klog("FhRPC channel up on COM1 @115200 8N1");
 
+    load_boot_cfg();
+    boot_gui   = cfg_flag("gui",   0);
+    boot_mouse = cfg_flag("mouse", 1);
+    if (boot_cfg_text[0])
+        klog("boot: BOOT.CFG found (%u bytes) gui=%d mouse=%d",
+             (u32)strlen(boot_cfg_text), boot_gui, boot_mouse);
+    else
+        klog("boot: no BOOT.CFG, staying on text console");
+
     sti();
     klog("interrupts enabled - system running in long mode");
+
+    if (boot_gui) {
+        int rc = gfx_init();
+        if (rc == 0) {
+            klog("boot: gui=1, entering desktop");
+            wm_init();
+            wm_run();                  /* 自动进桌面，正常不返回 */
+        } else {
+            klog("boot: gui=1 but framebuffer init failed rc=%d", rc);
+        }
+    }
 
     console_puts("\nFhzfhos> ");
 
