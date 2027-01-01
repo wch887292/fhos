@@ -56,10 +56,12 @@ bootargs 回显 BOOT.CFG 内容与解析结果
 
 ```bash
 python3 tools/qdesk.py            # 无头启动 + 注入鼠标/键盘 + 两张截图比对
-python3 tools/persist_test.py     # 写盘掉电回环：两次启动中间 SIGKILL（需 QEMU）
-python3 tools/verify.py           # 319 项离线静态/结构校验
+python3 tools/persist_test.py     # 内核写盘掉电回环：两次启动中间 SIGKILL（需 QEMU）
+python3 tools/pe_persist_test.py  # 真实 PE 经 fhcrt 写文件的掉电回环（需 QEMU）
+python3 tools/verify.py           # 离线静态/结构校验（项数见脚本末尾输出）
 make check                        # 同上（含宿主单元测试）
 make persist-test                 # 等价于 persist_test.py（需 qemu-system-x86_64）
+make pe-persist-test              # 构建 PERSIST.EXE 并跑 PE 掉电回环
 ```
 
 `qdesk.py` 判定条件：串口出现 `WM READY`、首帧颜色数 ≥8、光标移动有像素变化、
@@ -70,11 +72,23 @@ make persist-test                 # 等价于 persist_test.py（需 qemu-system-
 第二次启动校验数据仍在（串口 `PERSIST WRITE_OK` / `PERSIST REBOOT_OK`），
 并在宿主侧复核镜像字节。该测试依赖真实 AHCI/FLUSH，不进默认 `make check`。
 
+`pe_persist_test.py` 验证的是**用户态真实 PE** 链路：数据盘放入
+`PERSIST.EXE` 与 `BOOT.CFG`（`gui=0`、`autorun=PERSIST.EXE`），内核开机
+自动运行该 PE；PE 经 fhcrt 的 `fopen("w"/"a")/fwrite/fclose` 走
+`SYS_FILE_WRITEOUT(49)`/`SYS_FILE_APPEND(50)` 写 `PETEST.TXT`，即时读回
+打印 `PE_WRITE_OK`，脚本随即 SIGKILL；第二次启动同一 PE 走只读分支打印
+`PE_REBOOT_OK`，宿主再复核镜像字节。`autorun=NAME.EXE` 是通用开机自启
+钩子，正常数据盘不配置即不触发。
+
 ## 6. 已知边界
 
 - 无窗口缩放/最小化/关闭语义（右上角方块只是视觉标记）
 - 无控件、无裁剪区域、无子窗口
 - 8x16 字库只有 ASCII，中文显示为 `?`
 - 文件系统为根目录单层 8.3 短名 FAT32；已支持新建/覆盖/真追加写与
-  `FLUSH CACHE EXT`，掉电持久性由 `persist_test.py` 守护；
-  暂不支持子目录路径、长文件名、删除与重命名
+  `FLUSH CACHE EXT`，掉电持久性由 `persist_test.py`（内核自检）与
+  `pe_persist_test.py`（真实 PE/fhcrt stdio）双重守护；
+  用户态写为"内存攒批、`fclose` 整文件落盘"模型，写流仅支持回到开头，
+  暂不支持随机定位写；暂不支持子目录路径、长文件名、删除与重命名
+- Win32 原生 `CreateFileA/WriteFile` 文件句柄 API 尚未接入；当前 PE 写文件
+  走 msvcrt stdio（fhcrt），`WriteFile` 仍为控制台输出语义

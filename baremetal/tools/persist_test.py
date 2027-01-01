@@ -64,15 +64,16 @@ def serial_text(path: str) -> bytes:
         return b""
 
 
-def wait_marker(serial_path: str, want: bytes, timeout: float, proc):
-    """等到 want 标记；出现 PERSIST FAIL 或进程提前退出也立即返回。"""
+def wait_marker(serial_path: str, want: bytes, timeout: float, proc,
+                fail_markers=(b"PERSIST FAIL",)):
+    """等到 want 标记；出现任一 fail_marker 或进程提前退出也立即返回。"""
     deadline = time.time() + timeout
     data = b""
     while time.time() < deadline:
         data = serial_text(serial_path)
         if want in data:
             return True, data
-        if b"PERSIST FAIL" in data:
+        if any(m in data for m in fail_markers):
             return False, data
         if proc.poll() is not None:
             time.sleep(0.3)
@@ -96,7 +97,8 @@ def kill_vm(proc):
         pass
 
 
-def boot_once(qemu, sys_img, data_img, serial_path, timeout, want):
+def boot_once(qemu, sys_img, data_img, serial_path, timeout, want,
+              fail_markers=(b"PERSIST FAIL",)):
     if os.path.exists(serial_path):
         os.remove(serial_path)
 
@@ -113,7 +115,7 @@ def boot_once(qemu, sys_img, data_img, serial_path, timeout, want):
         start_new_session=True,
     )
     try:
-        return wait_marker(serial_path, want, timeout, proc)
+        return wait_marker(serial_path, want, timeout, proc, fail_markers)
     finally:
         kill_vm(proc)
 

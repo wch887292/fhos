@@ -1112,6 +1112,47 @@ def check_persist_roundtrip(base):
           "persist_test.py" in doc and "FLUSH CACHE" in doc)
 
 
+def check_pe_user_write(base):
+    """Stage1.11：真实 mingw PE 经 fhcrt stdio 写文件的接线守护。
+
+    动态掉电回环由 tools/pe_persist_test.py 在装有 QEMU 的机器上执行；
+    这里守护 PE 源码、autorun 钩子、构建规则与 fhcrt 导出未被误删。
+    """
+    def read(rel):
+        p = os.path.join(base, rel)
+        if not os.path.exists(p):
+            return ""
+        with open(p, encoding="utf-8") as f:
+            return f.read()
+
+    pe = read("user/persist_demo.c")
+    km = read("kernel64/kmain64.c")
+    mk = read("Makefile")
+    pt = read("tools/pe_persist_test.py")
+    exp = read("tools/mkfhcrt.py")
+    doc = read("RUN-STAGE19.md")
+
+    check("S1.11 PE 用 fhcrt stdio 新建/追加/读回并输出判定标记",
+          all(s in pe for s in (
+              'fopen(PTEST_NAME, "w")', 'fopen(PTEST_NAME, "a")',
+              "fwrite", "fclose", "fread",
+              "PE_WRITE_OK", "PE_REBOOT_OK")))
+    check("S1.11 内核提供 autorun= 开机自动运行 PE 钩子",
+          'cfg_str("autorun"' in km and
+          "umsched_run_pe(boot_autorun)" in km)
+    check("S1.11 PE 掉电脚本强杀重启并校验两阶段标记",
+          bool(pt) and "PE_WRITE_OK" in pt and "PE_REBOOT_OK" in pt and
+          "SIGKILL" in pt and "autorun=" in pt)
+    check("S1.11 Makefile 提供 PERSIST.EXE 与 pe-persist-test 目标",
+          "PERSIST.EXE" in mk and "pe-persist-test:" in mk and
+          "persist_demo.c" in mk)
+    check("S1.11 fhcrt 导出 fopen/fwrite/fclose/fread 供 PE 导入",
+          all(('"%s"' % n) in exp for n in
+              ("fopen", "fwrite", "fclose", "fread")))
+    check("S1.11 运行文档说明 PE 持久化与 autorun 用法",
+          "pe_persist_test.py" in doc and "autorun" in doc)
+
+
 def main():
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     check_elf(os.path.join(base, "build/boot32.elf"), False,
@@ -1151,6 +1192,7 @@ def main():
     check_stage189(base)
     check_stage19(base)
     check_persist_roundtrip(base)
+    check_pe_user_write(base)
     check_hosttests(base)
 
     print("=" * 62)

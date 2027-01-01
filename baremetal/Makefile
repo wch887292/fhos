@@ -189,6 +189,20 @@ check: $(BUILD)/fhos.img $(PE_EXE)
 persist-test: $(BUILD)/fhos.img
 	$(PYTHON) tools/persist_test.py --img $(BUILD)/fhos.img
 
+# ---- Stage1.11：真实 mingw PE 经 fhcrt stdio 写文件的掉电回环 ----
+PERSIST_PE := $(BUILD)/PERSIST.EXE
+
+$(PERSIST_PE): user/persist_demo.c | $(BUILD)
+	$(MINGW) -nostartfiles -O2 -Wall \
+	    -Wl,--entry,_start -Wl,--subsystem,console \
+	    -Wl,--image-base,0x8000000000 \
+	    -o $@ $< -lmsvcrt -lkernel32
+	@echo "[ok] PERSIST.EXE $$(stat -c%s $@) bytes (mingw PE32+ stdio)"
+
+.PHONY: pe-persist-test
+pe-persist-test: $(BUILD)/fhos.img $(PERSIST_PE)
+	$(PYTHON) tools/pe_persist_test.py --img $(BUILD)/fhos.img --pe $(PERSIST_PE)
+
 clean:
 	rm -rf $(BUILD)
 # 6MB 映像的同一份代码：验证"映像可以超过 2MB"（Stage1.8.2）

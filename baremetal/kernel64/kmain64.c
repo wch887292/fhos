@@ -24,6 +24,7 @@ static char boot_cfg_text[BOOT_CFG_MAX + 1];
 static int  boot_gui  = 0;
 static int  boot_mouse = 1;
 static int  boot_persist = 0;   /* BOOT.CFG persist=1：跑写盘掉电自检 */
+static char boot_autorun[32];  /* BOOT.CFG autorun=NAME.EXE：开机自动跑 PE */
 
 void klog(const char *fmt, ...)
 {
@@ -300,6 +301,36 @@ static int cfg_flag(const char *key, int def)
     return def;
 }
 
+/* 取字符串配置项（如 autorun=PERSIST.EXE）；缺失时 out 为空串。
+ * FAT 目录里的文件名是大写，故把值里的小写字母统一转大写。 */
+static void cfg_str(const char *key, char *out, u32 outsz)
+{
+    const char *p = boot_cfg_text;
+    u32 klen = (u32)strlen(key);
+    u32 i;
+
+    if (outsz) out[0] = 0;
+    if (!outsz) return;
+
+    while (*p) {
+        while (*p == ';' || *p == ' ' || *p == '\t') p++;
+        if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            const char *v = p + klen + 1;
+            while (*v == ' ') v++;
+            i = 0;
+            while (*v && *v != ';' && *v != ' ' && *v != '\t' &&
+                   *v != '\r' && *v != '\n' && i + 1 < outsz) {
+                char c = *v++;
+                if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+                out[i++] = c;
+            }
+            out[i] = 0;
+            return;
+        }
+        while (*p && *p != ';' && *p != '\n') p++;
+    }
+}
+
 /* ============================================================
  * 写盘持久化 / 掉电自检（仅 BOOT.CFG: persist=1 触发）
  *
@@ -467,6 +498,7 @@ void kmain64(void)
     boot_gui   = cfg_flag("gui",   0);
     boot_mouse = cfg_flag("mouse", 1);
     boot_persist = cfg_flag("persist", 0);
+    cfg_str("autorun", boot_autorun, sizeof(boot_autorun));
     if (boot_cfg_text[0])
         klog("boot: BOOT.CFG found (%u bytes) gui=%d mouse=%d",
              (u32)strlen(boot_cfg_text), boot_gui, boot_mouse);
@@ -479,6 +511,15 @@ void kmain64(void)
     /* 掉电持久化自检（测试数据盘 BOOT.CFG 显式打开，正常盘不触发） */
     if (boot_persist)
         run_persist_selftest();
+
+    /* Stage1.11：开机自动运行指定 PE（BOOT.CFG autorun=NAME.EXE）。
+     * umsched_run_pe 阻塞到该 PE 退出；无人值守跑用户态写文件验收用。 */
+    if (boot_autorun[0]) {
+        int arc;
+        klog("autorun: %s", boot_autorun);
+        arc = umsched_run_pe(boot_autorun);
+        klog("autorun: %s finished rc=%d", boot_autorun, arc);
+    }
 
     if (boot_gui) {
         int rc = gfx_init();
