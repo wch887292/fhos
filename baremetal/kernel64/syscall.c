@@ -13,6 +13,7 @@
 #include "vfs.h"
 #include "fs.h"
 #include "gfx.h"
+#include "keyboard.h"
 
 extern void syscall_entry(void);
 
@@ -454,6 +455,32 @@ static u64 nt_fs_lasterr(u64 a, u64 b, u64 c, u64 d, u64 e)
 {
     (void)a; (void)b; (void)c; (void)d; (void)e;
     return (u64)(long long)g_fs_last_err;   /* 负数按 64 位补码返回 */
+}
+
+/* ---------- Stage2.2b：用户态输入消息 ----------
+ * 非阻塞取一个原始键盘事件并拷贝到用户定长结构。GUI PE 独占图形模式时
+ * 没有 wm_poll 消费键盘队列，事件由 IRQ1 入队、在这里被 PE 取走。
+ * 返回 1=有事件，0=队列空，(u64)-1=参数/地址错误。 */
+static u64 nt_input_poll(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    struct process *p = proc_current();
+    struct kbd_event ke;
+    struct fhos_input_msg m;
+
+    (void)c; (void)d; (void)e;
+    if (!p || !p->pml4 || a == 0 || b < sizeof(m)) return (u64)-1;
+    if (!keyboard_poll_event(&ke)) return 0;
+
+    memset(&m, 0, sizeof(m));
+    m.type  = ke.pressed ? 1u : 2u;   /* 1=按下 2=松开 */
+    m.key   = (u32)(unsigned char)ke.ch;
+    m.sc    = ke.sc;
+    m.flags = (u32)(ke.shift ? 1u : 0) | (ke.ctrl ? 2u : 0) |
+              (ke.alt ? 4u : 0);
+    m.x = 0; m.y = 0;                 /* 鼠标消息留下一刀 */
+
+    if (win32_uwrite(p->pml4, a, &m, sizeof(m)) != 0) return (u64)-1;
+    return 1;
 }
 
 /* ---------- Stage1.8.7：目录遍历 ----------
@@ -930,6 +957,7 @@ static sys_fn sys_table[] = {
     [SYS_FS_CHDIR]         = nt_fs_chdir,
     [SYS_FS_LASTERR]       = nt_fs_lasterr,
     [SYS_FS_FTRUNCATE]     = nt_fs_ftruncate,
+    [SYS_INPUT_POLL]       = nt_input_poll,
 };
 
 #define SYS_COUNT (sizeof(sys_table) / sizeof(sys_table[0]))

@@ -1414,6 +1414,46 @@ def check_stage22(base):
                "SAMPLES", "red-block", "titlebar", "parse_ppm")))
 
 
+def check_stage22b(base):
+    """Stage2.2b：用户态键盘输入消息（73 号轮询 + 真实 PE 按键交互）"""
+    sh = _src(base, "kernel64/syscall.h")
+    sc = _src(base, "kernel64/syscall.c")
+    demo = _src(base, "user/input_demo.c")
+    mk = open(os.path.join(base, "Makefile"), encoding="utf-8").read()
+    it = open(os.path.join(base, "tools/input_pe_test.py"), encoding="utf-8").read()
+
+    check("S2.2b 定义 73 号 SYS_INPUT_POLL 与 24 字节定长消息结构",
+          re.search(r"#define\s+SYS_INPUT_POLL\s+73\b", sh) and
+          "struct fhos_input_msg" in sh and
+          all(t in sh for t in ("u32 type", "u32 key", "u32 sc", "u32 flags")))
+    check("S2.2b 内核非阻塞取键盘事件并经 win32_uwrite 回拷用户缓冲",
+          '#include "keyboard.h"' in sc and
+          "static u64 nt_input_poll" in sc and
+          "keyboard_poll_event(&ke)" in sc and
+          "win32_uwrite(p->pml4, a, &m, sizeof(m))" in sc and
+          "[SYS_INPUT_POLL]" in sc)
+    check("S2.2b 参数校验：缓冲为空或小于消息体返回 -1，队列空返回 0",
+          "b < sizeof(m)" in sc and "return 0;" in sc)
+
+    check("S2.2b INPUT.EXE 经 int80 调 73 号并只响应空格按下事件",
+          "SYS_INPUT_POLL 73" in demo and 'int $0x80' in demo and
+          "m.type == 1" in demo and "m.key == ' '" in demo)
+    check("S2.2b 收到按键后翻转色块/计数并打印可观测标记",
+          all(t in demo for t in
+              ("INPUT_READY", "INPUT_KEY_OK", "CLR_GREEN", "CLR_RED",
+               "count:")))
+
+    check("S2.2b Makefile 提供 INPUT.EXE 与 input-test",
+          "INPUT_PE := $(BUILD)/INPUT.EXE" in mk and
+          "user/input_demo.c" in mk and "input-test" in mk and
+          "tools/input_pe_test.py" in mk)
+    check("S2.2b 自动化：sendkey spc 注入、校验串口计数与红->绿->红像素",
+          all(t in it for t in
+              ('"spc"', "sendkey", "INPUT_READY", "INPUT_KEY_OK",
+               "GREEN", "RED", "wait_marker", "screendump")) and
+          "wait_marker(q, 1" in it and "wait_marker(q, 2" in it)
+
+
 def main():
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     check_elf(os.path.join(base, "build/boot32.elf"), False,
@@ -1462,6 +1502,7 @@ def main():
     check_stage20(base)
     check_stage21(base)
     check_stage22(base)
+    check_stage22b(base)
     check_hosttests(base)
 
     print("=" * 62)

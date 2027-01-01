@@ -68,6 +68,19 @@
 #define SYS_FS_LASTERR   71 /* -> 最近一次 fs_* 负错误码（0=无） */
 #define SYS_FS_FTRUNCATE 72 /* rdi=fd, rsi=u64 size -> 0 / -1（按打开句柄截断） */
 
+/* ---- Stage2.2b：用户态输入消息（非阻塞轮询原始键盘/鼠标事件） ---- */
+#define SYS_INPUT_POLL   73 /* rdi=用户缓冲, rsi=缓冲字节数 -> 1=事件 0=空 -1=错 */
+
+/* 与用户态约定的定长消息（24 字节，字段均为 u32，避免对齐/指针问题） */
+struct fhos_input_msg {
+    u32 type;   /* 1=键按下 2=键松开（预留 3=鼠标移动 4=按钮） */
+    u32 key;    /* 可打印字符 ASCII；功能键为 0（看 sc） */
+    u32 sc;     /* PC set-1 scancode（已去 0x80） */
+    u32 flags;  /* bit0 shift / bit1 ctrl / bit2 alt */
+    s32 x;      /* 预留：鼠标坐标 */
+    s32 y;
+};
+
 void sys_gdi_reset(u32 pid);   /* 进程退出时清 GDI 状态 */
 
 void syscall_init(void);

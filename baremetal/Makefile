@@ -249,6 +249,21 @@ gui-test: $(BUILD)/fhos.img $(GUI_PE)
 	$(PYTHON) tools/gui_pe_test.py \
 	    --img $(BUILD)/fhos.img --pe $(GUI_PE)
 
+# ---- Stage2.2b：PE 经 73 号调用轮询键盘，按键改变画面 ----
+INPUT_PE := $(BUILD)/INPUT.EXE
+
+$(INPUT_PE): user/input_demo.c | $(BUILD)
+	$(MINGW) -nostartfiles -O2 -Wall \
+	    -Wl,--entry,_start -Wl,--subsystem,console \
+	    -Wl,--image-base,0x8000000000 \
+	    -o $@ $< -lgdi32 -luser32 -lkernel32
+	@echo "[ok] INPUT.EXE $$(stat -c%s $@) bytes (keyboard input PE)"
+
+.PHONY: input-test
+input-test: $(BUILD)/fhos.img $(INPUT_PE)
+	$(PYTHON) tools/input_pe_test.py \
+	    --img $(BUILD)/fhos.img --pe $(INPUT_PE)
+
 clean:
 	rm -rf $(BUILD)
 # 6MB 映像的同一份代码：验证"映像可以超过 2MB"（Stage1.8.2）
