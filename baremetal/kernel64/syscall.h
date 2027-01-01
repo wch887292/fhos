@@ -58,6 +58,16 @@
 #define SYS_GDI_TEXTOUT      63 /* rdi=hdc,rsi=x,rdx=y,r10=字符串 -> 非0 */
 #define SYS_GDI_SETBKCOLOR   64 /* rdi=hdc,rsi=COLORREF -> 旧背景色 */
 
+/* ---- Stage2.1：命名空间操作（PE/Win32 文件 API 下沉到 fs_*） ---- */
+#define SYS_FS_MKDIR     65 /* rdi=path -> 0 / -1（最近错误走 71） */
+#define SYS_FS_RMDIR     66 /* rdi=path -> 0 / -1 */
+#define SYS_FS_UNLINK    67 /* rdi=path -> 0 / -1 */
+#define SYS_FS_RENAME    68 /* rdi=oldpath, rsi=newpath -> 0 / -1 */
+#define SYS_FS_TRUNCATE  69 /* rdi=path, rsi=u64 size -> 0 / -1 */
+#define SYS_FS_CHDIR     70 /* rdi=path -> 0 / -1 */
+#define SYS_FS_LASTERR   71 /* -> 最近一次 fs_* 负错误码（0=无） */
+#define SYS_FS_FTRUNCATE 72 /* rdi=fd, rsi=u64 size -> 0 / -1（按打开句柄截断） */
+
 void sys_gdi_reset(u32 pid);   /* 进程退出时清 GDI 状态 */
 
 void syscall_init(void);

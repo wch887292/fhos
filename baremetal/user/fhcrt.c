@@ -49,6 +49,16 @@ typedef unsigned long long size_t_f;
 #define SYS_W32_FINDNEXT  54u   /* (handle, finddata)-> 1 有 / 0 结束 */
 #define SYS_W32_FINDCLOSE 55u   /* (handle)          -> 1 */
 
+/* Stage2.1：命名空间操作。失败统一 -1，再用 LASTERR 取 fs_* 负码 */
+#define SYS_FS_MKDIR      65u
+#define SYS_FS_RMDIR      66u
+#define SYS_FS_UNLINK     67u
+#define SYS_FS_RENAME     68u
+#define SYS_FS_TRUNCATE   69u   /* (path, size) */
+#define SYS_FS_CHDIR      70u
+#define SYS_FS_LASTERR    71u
+#define SYS_FS_FTRUNCATE  72u   /* (fd, size) 按打开句柄截断 */
+
 #ifndef FHCRT_HOST_TEST
 static inline u64 fc_sys(u64 nr, u64 a, u64 b, u64 c)
 {
@@ -66,6 +76,9 @@ static inline u64 fc_sys(u64 nr, u64 a, u64 b, u64 c)
     return 0;
 }
 #endif
+
+/* Stage2.1：最近一次 Win32 错误码（PE/host 两分支共享，GetLastError 读它） */
+static u32 g_winerr = 0;
 
 /* ---- 小工具（自己实现，避免 -fno-builtin 下找不到符号） ---- */
 static size_t_f s_len(const char *s)
@@ -1066,6 +1079,148 @@ int CloseHandle(void *h)
     fc_sys(SYS_W32_CLOSEHANDLE, (u64)h, 0, 0);
     return 1;
 }
+
+/* ============================================================
+ * Stage2.1：目录 / 删除 / 改名 / 截断 / 当前目录（Win32 兼容层）
+ *
+ * 内核命名空间调用失败统一返回 -1，真正的 fs_* 负错误码要用
+ * SYS_FS_LASTERR 再取一次，缓存进 g_winerr 供 GetLastError 读取。
+ * ============================================================ */
+
+/* fs.h 的 enum fs_err 负值 -> Win32 错误码 */
+static void fc_seterr_from_fs(void)
+{
+    long long k = (long long)fc_sys(SYS_FS_LASTERR, 0, 0, 0);
+    switch (k) {
+        case -2:  g_winerr = 112; break;  /* NOSPC    ERROR_DISK_FULL */
+        case -3:  g_winerr = 2;   break;  /* NOENT    ERROR_FILE_NOT_FOUND */
+        case -4:  g_winerr = 183; break;  /* EXIST    ERROR_ALREADY_EXISTS */
+        case -5:  g_winerr = 87;  break;  /* INVAL    ERROR_INVALID_PARAMETER */
+        case -6:  g_winerr = 5;   break;  /* ISDIR    ERROR_ACCESS_DENIED */
+        case -7:  g_winerr = 267; break;  /* NOTDIR   ERROR_DIRECTORY */
+        case -8:  g_winerr = 145; break;  /* NOTEMPTY ERROR_DIR_NOT_EMPTY */
+        case -9:  g_winerr = 32;  break;  /* BUSY     ERROR_SHARING_VIOLATION */
+        case -10: g_winerr = 123; break;  /* NAMELEN  ERROR_INVALID_NAME */
+        case -11: g_winerr = 21;  break;  /* NOFILESYS ERROR_NOT_READY */
+        case -12: g_winerr = 87;  break;  /* RANGE    ERROR_INVALID_PARAMETER */
+        default:  g_winerr = 31;  break;  /* IO/其它  ERROR_GEN_FAILURE */
+    }
+}
+
+int CreateDirectoryA(const char *path, void *sa)
+{
+    (void)sa;
+    if (!path) { g_winerr = 87; return 0; }
+    if (fc_sys(SYS_FS_MKDIR, (u64)path, 0, 0) == (u64)-1) {
+        fc_seterr_from_fs();
+        return 0;
+    }
+    g_winerr = 0;
+    return 1;
+}
+
+int RemoveDirectoryA(const char *path)
+{
+    if (!path) { g_winerr = 87; return 0; }
+    if (fc_sys(SYS_FS_RMDIR, (u64)path, 0, 0) == (u64)-1) {
+        fc_seterr_from_fs();
+        return 0;
+    }
+    g_winerr = 0;
+    return 1;
+}
+
+int DeleteFileA(const char *path)
+{
+    if (!path) { g_winerr = 87; return 0; }
+    if (fc_sys(SYS_FS_UNLINK, (u64)path, 0, 0) == (u64)-1) {
+        fc_seterr_from_fs();
+        return 0;
+    }
+    g_winerr = 0;
+    return 1;
+}
+
+int MoveFileA(const char *oldpath, const char *newpath)
+{
+    if (!oldpath || !newpath) { g_winerr = 87; return 0; }
+    if (fc_sys(SYS_FS_RENAME, (u64)oldpath, (u64)newpath, 0) == (u64)-1) {
+        fc_seterr_from_fs();
+        return 0;
+    }
+    g_winerr = 0;
+    return 1;
+}
+
+int SetCurrentDirectoryA(const char *path)
+{
+    if (!path) { g_winerr = 87; return 0; }
+    if (fc_sys(SYS_FS_CHDIR, (u64)path, 0, 0) == (u64)-1) {
+        fc_seterr_from_fs();
+        return 0;
+    }
+    g_winerr = 0;
+    return 1;
+}
+
+/* 移动文件指针。demo 用只读句柄 + FILE_BEGIN 定位后 SetEndOfFile。
+ * 写缓冲流（wmode）内容在 fclose 才整文件落盘，这里只移动用户态 pos，
+ * 与既有 fseek 语义一致；读流同时同步内核 fd 偏移。 */
+u32 SetFilePointer(void *h, int dist, int *hi, int method)
+{
+    FFILE *f;
+    (void)hi;
+    if (!fc_is_file_handle(h)) { g_winerr = 6; return 0xFFFFFFFFu; }
+    f = (FFILE *)h;
+
+    if (method == 0) {            /* FILE_BEGIN */
+        if (dist < 0) { g_winerr = 87; return 0xFFFFFFFFu; }
+        f->pos = (u32)dist;
+    } else if (method == 1) {     /* FILE_CURRENT */
+        if (dist < 0 && (u32)(-dist) > f->pos) { g_winerr = 87; return 0xFFFFFFFFu; }
+        f->pos = (u32)((int)f->pos + dist);
+    } else if (method == 2) {     /* FILE_END */
+        if (f->fd >= 0) {
+            u64 sz = fc_sys(SYS_FILE_SEEK, (u64)f->fd, 0, 2);
+            if (sz == (u64)-1) { fc_seterr_from_fs(); return 0xFFFFFFFFu; }
+            f->pos = (u32)((int)sz + dist);
+        } else {
+            f->pos = (u32)((int)f->pos + dist);
+        }
+    } else {
+        g_winerr = 87;
+        return 0xFFFFFFFFu;
+    }
+
+    if (f->fd >= 0)
+        (void)fc_sys(SYS_FILE_SEEK, (u64)f->fd, (u64)f->pos, 0);
+    return f->pos;
+}
+
+/* 截断/扩展到当前文件指针位置。读句柄持有内核 fd，走 ftruncate，
+ * 与 Win32 SetEndOfFile 一致（句柄保持打开，不触发路径占用拒绝）。
+ * 写缓冲流（wmode）内容在 fclose 才整文件落盘，必须先 CloseHandle 落盘、
+ * 再以只读方式重开定位截断，否则缓冲会在关闭时把截断结果覆盖回去。 */
+int SetEndOfFile(void *h)
+{
+    FFILE *f;
+    u64 r;
+    if (!fc_is_file_handle(h)) { g_winerr = 6; return 0; }
+    f = (FFILE *)h;
+
+    if (f->fd >= 0) {
+        r = fc_sys(SYS_FS_FTRUNCATE, (u64)f->fd, (u64)f->pos, 0);
+    } else {
+        if (!f->name[0]) { g_winerr = 6; return 0; }
+        r = fc_sys(SYS_FS_TRUNCATE, (u64)f->name, (u64)f->pos, 0);
+    }
+    if (r == (u64)-1) {
+        fc_seterr_from_fs();
+        return 0;
+    }
+    g_winerr = 0;
+    return 1;
+}
 #else
 static void fc_emit(const char *s, size_t_f n) { fc_puts(s, n); }
 #endif /* !FHCRT_HOST_TEST */
@@ -1220,7 +1375,7 @@ u64 Sleep(u32 ms)
     return 0;
 }
 
-u32 GetLastError(void) { return 0; }
+u32 GetLastError(void) { return g_winerr; }
 
 void GetStartupInfoA(void *si)
 {

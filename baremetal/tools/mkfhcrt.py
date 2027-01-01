@@ -35,6 +35,9 @@ EXPORT_NAMES = [
     "LeaveCriticalSection", "MultiByteToWideChar", "SetUnhandledExceptionFilter",
     "Sleep", "TlsGetValue", "VirtualProtect", "VirtualQuery",
     "WideCharToMultiByte",
+    # Stage2.1：命名空间 / 截断 / 当前目录
+    "CreateDirectoryA", "RemoveDirectoryA", "DeleteFileA", "MoveFileA",
+    "SetCurrentDirectoryA", "SetFilePointer", "SetEndOfFile",
 ]
 
 

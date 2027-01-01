@@ -84,6 +84,14 @@ u64 vfs_tell(int fd)
     return fd_table[fd].offset;
 }
 
+/* Stage2.1：按 fd 取打开文件（供 ftruncate 等"句柄自身操作"使用，
+ * 调用方持有该 fd，因此不走路径版的占用拒绝）。非法 fd 返回 NULL。 */
+struct file *vfs_fd_get(int fd)
+{
+    if (fd < 0 || fd >= VFS_MAX_OPEN || !fd_table[fd].used) return NULL;
+    return &fd_table[fd];
+}
+
 /* Stage2.0：该目录下同名文件是否仍有打开的 fd（删除/改名占用检查）。
  * 名字匹配复用 FAT 的大小写不敏感比较。 */
 int vfs_name_busy(u32 dir_cluster, const char *name)

@@ -48,6 +48,15 @@ PROFILES = {
         "want1": b"W32_WRITE_OK",
         "want2": b"W32_REBOOT_OK",
     },
+    "fsops": {
+        # Stage2.1：目录/改名/截断/删除。最终 G.TXT 内容为 "01234"，
+        # OPSDIR 目录与 DONE 标记存在；删除项不做字节否定（FAT 删除目录项
+        # 仅置 0xE5，名字余字节可能残留），以 PE 重启分支的语义断言为准。
+        "pe": "build/FSOPS.EXE",
+        "want1": b"FS_WRITE_OK",
+        "want2": b"FS_REBOOT_OK",
+        "host_contains": [b"01234", b"OPSDIR", b"G       TXT", b"DONE"],
+    },
 }
 
 # 任一阶段出现这些子串都提前判失败，不必干等超时
@@ -75,10 +84,11 @@ def main() -> int:
 
     prof = PROFILES[a.profile]
     pe_path = a.pe or prof["pe"]
-    seg1, seg2 = prof["seg1"], prof["seg2"]
+    seg1, seg2 = prof.get("seg1", b""), prof.get("seg2", b"")
     expect = seg1 + seg2
     want1, want2 = prof["want1"], prof["want2"]
-    data_name = prof["data"]
+    data_name = prof.get("data", "(namespace ops)")
+    host_contains = prof.get("host_contains", [])
 
     qemu = a.qemu or os.environ.get("QEMU") or shutil.which("qemu-system-x86_64") \
         or "/usr/bin/qemu-system-x86_64"
@@ -117,11 +127,15 @@ def main() -> int:
         ]))
 
     log("[%s] 工作目录 %s" % (a.profile, work))
-    log("PE=%s (%d 字节)，autorun=%s，目标 %s（%d 字节）" %
-        (pe_path, len(pe_bytes), autorun_name, data_name, len(expect)))
+    if expect:
+        log("PE=%s (%d 字节)，autorun=%s，目标 %s（%d 字节）" %
+            (pe_path, len(pe_bytes), autorun_name, data_name, len(expect)))
+    else:
+        log("PE=%s (%d 字节)，autorun=%s，命名空间操作 profile" %
+            (pe_path, len(pe_bytes), autorun_name))
 
     # ---------- 第一次：写 + 即时读回，然后掉电 ----------
-    log("第一次启动：autorun 运行 %s 写 %s" % (autorun_name, data_name))
+    log("第一次启动：autorun 运行 %s（%s）" % (autorun_name, data_name))
     ok1, log1 = boot_once(
         qemu, sys_img, data_img,
         os.path.join(work, "serial1.log"), a.timeout,
@@ -147,11 +161,19 @@ def main() -> int:
 
     # ---------- 宿主侧第三方字节复核 ----------
     disk = open(data_img, "rb").read()
-    if not (seg1 in disk and seg2 in disk):
-        log("FAIL: 宿主镜像未找到 PE 写入的完整两段 "
-            "(seg1=%s seg2=%s)" % (seg1 in disk, seg2 in disk))
-        return 2
-    log("宿主镜像复核：两段数据均在（连续拼接=%s）" % (expect in disk))
+    if host_contains:
+        missing = [tok for tok in host_contains if tok not in disk]
+        if missing:
+            log("FAIL: 宿主镜像缺少期望字节：%s" %
+                [m.decode("ascii", "replace") for m in missing])
+            return 2
+        log("宿主镜像复核：%d 项目录/内容字节均在" % len(host_contains))
+    else:
+        if not (seg1 in disk and seg2 in disk):
+            log("FAIL: 宿主镜像未找到 PE 写入的完整两段 "
+                "(seg1=%s seg2=%s)" % (seg1 in disk, seg2 in disk))
+            return 2
+        log("宿主镜像复核：两段数据均在（连续拼接=%s）" % (expect in disk))
 
     log("PASS[%s]: 真实 PE 用户态写入在掉电重启后完整保留" % a.profile)
     print("=" * 60)

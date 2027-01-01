@@ -704,8 +704,9 @@ def check_stage17(base):
           all(f"[SYS_FILE_{n}]" in sc for n in ("OPEN", "CLOSE", "READ", "SEEK", "WRITEOUT")))
     check("S1.8.6 打开文件时读用户态文件名（逐字节 uread）",
           "sc_read_str" in sc and "win32_uread(pml4, va + i, &c, 1)" in sc)
-    check("S1.8.6 写文件走内存攒+一次性落盘（内核无随机写）",
-          "fat32_write_file(name, tmp, len)" in sc)
+    check("S1.8.6 写文件经 fs 路径层攒批一次性落盘（Stage2.1 起；内核无随机写）",
+          "fs_write(name, tmp, len)" in sc
+          and "fat32_write_file_dir(" in src("kernel64/fs_path.c"))
     check("S1.8.6 单文件写上限受 2MB 页约束",
           "len > PAGE_2M - 4096" in sc)
     check("S1.8.6 fhcrt 提供 fopen/fclose/fread/fwrite/fseek/ftell",
@@ -1276,6 +1277,95 @@ def check_stage20(base):
           and "trunc BIG.TXT 5" in qf and "rmdir DIR2" in qf)
 
 
+def check_stage21(base):
+    """Stage2.1：把内核 fs_* 命名空间能力暴露到用户态 PE（Win32/fhcrt）"""
+    sh = _src(base, "kernel64/syscall.h")
+    sc = _src(base, "kernel64/syscall.c")
+    fsp = _src(base, "kernel64/fs_path.c")
+    fsh = _src(base, "kernel64/fs.h")
+    vc = _src(base, "kernel64/vfs.c")
+    vh = _src(base, "kernel64/vfs.h")
+    crt = _src(base, "user/fhcrt.c")
+    demo = _src(base, "user/fsops_demo.c")
+    mkexp = open(os.path.join(base, "tools/mkfhcrt.py"), encoding="utf-8").read()
+    pep = open(os.path.join(base, "tools/pe_persist_test.py"), encoding="utf-8").read()
+    mk = open(os.path.join(base, "Makefile"), encoding="utf-8").read()
+
+    import re as _re
+    _nums = {"MKDIR": 65, "RMDIR": 66, "UNLINK": 67, "RENAME": 68,
+             "TRUNCATE": 69, "CHDIR": 70, "LASTERR": 71, "FTRUNCATE": 72}
+    check("S2.1 新增命名空间系统调用号 65-72（含按 fd 截断）",
+          all(_re.search(rf"#define\s+SYS_FS_{n}\s+{k}\b", sh)
+              for n, k in _nums.items()))
+    check("S2.1 七个路径调用 + ftruncate 全部挂进 sys_table",
+          all(f"[SYS_FS_{n}]" in sc for n in
+              ("MKDIR", "RMDIR", "UNLINK", "RENAME", "TRUNCATE",
+               "CHDIR", "LASTERR", "FTRUNCATE")))
+    check("S2.1 内核记录最近 fs 错误码，成功清零、失败统一回 -1",
+          "static int g_fs_last_err" in sc and
+          "g_fs_last_err = 0;" in sc and
+          "nt_fs_lasterr" in sc)
+    check("S2.1 WRITEOUT/APPEND/SIZE 改走 fs 路径层（支持子目录与占用错误）",
+          "fs_write(name, tmp, len)" in sc and
+          "fs_append(name, tmp, len)" in sc and
+          "fs_stat(name, &vn)" in sc)
+
+    check("S2.1 提供按已打开 fd 的 ftruncate（SetEndOfFile 句柄语义）",
+          "int fs_ftruncate(int fd, u64 newsize)" in fsp and
+          "vfs_fd_get(fd)" in fsp and
+          "f->node->size = newsize" in fsp and
+          "struct file *vfs_fd_get(int fd)" in vh and
+          "return &fd_table[fd];" in vc)
+    check("S2.1 ftruncate 对目录句柄报错并回收越界偏移",
+          "FS_ERR_ISDIR" in fsp and "if (f->offset > newsize) f->offset = newsize;" in fsp)
+    check("S2.1 fs 头导出 ftruncate",
+          "int fs_ftruncate(int fd, u64 newsize);" in fsh)
+
+    check("S2.1 fhcrt 实现目录/删除/改名/chdir/指针/截断 Win32 API",
+          all(t in crt for t in
+              ("int CreateDirectoryA(", "int RemoveDirectoryA(",
+               "int DeleteFileA(", "int MoveFileA(",
+               "int SetCurrentDirectoryA(", "u32 SetFilePointer(",
+               "int SetEndOfFile(")))
+    check("S2.1 fs 负错误码映射为 Win32 码（2/183/145/32/123/112/267 等）",
+          all(t in crt for t in
+              ("g_winerr = 2;", "g_winerr = 183;", "g_winerr = 145;",
+               "g_winerr = 32;", "g_winerr = 123;", "g_winerr = 112;",
+               "g_winerr = 267;")) and
+          "fc_seterr_from_fs" in crt)
+    check("S2.1 GetLastError 返回用户态缓存错误而非恒 0",
+          "u32 GetLastError(void) { return g_winerr; }" in crt)
+    check("S2.1 SetEndOfFile 对读句柄走 FTRUNCATE(fd,pos)，写流走路径",
+          "SYS_FS_FTRUNCATE" in crt and
+          "fc_sys(SYS_FS_FTRUNCATE, (u64)f->fd, (u64)f->pos, 0)" in crt and
+          "SYS_FS_TRUNCATE, (u64)f->name, (u64)f->pos, 0" in crt)
+
+    check("S2.1 mkfhcrt 导出白名单登记全部新 API（否则 PE IAT 无法解析）",
+          all(n in mkexp for n in
+              ('"CreateDirectoryA"', '"RemoveDirectoryA"', '"DeleteFileA"',
+               '"MoveFileA"', '"SetCurrentDirectoryA"', '"SetFilePointer"',
+               '"SetEndOfFile"')))
+
+    check("S2.1 真实 PE 验收程序覆盖建目录/重复错误码/chdir/截断/改名/删除",
+          all(t in demo for t in
+              ("CreateDirectoryA(\"OPSDIR\"", "ERR_ALREADY_EXISTS",
+               "SetCurrentDirectoryA(\"OPSDIR\")", "SetEndOfFile",
+               "MoveFileA(\"F.TXT\", \"G.TXT\")", "DeleteFileA",
+               "RemoveDirectoryA(\"EMPTY\")", "FS_WRITE_OK", "FS_REBOOT_OK")))
+    check("S2.1 重启分支校验截断内容与删除项不复活",
+          'fs_read("G.TXT"' in demo and 'fs_eq(buf, "01234", 5)' in demo and
+          "FS_REBOOT_FAIL unlink-resurrect" in demo and
+          "FS_REBOOT_FAIL rmdir-resurrect" in demo)
+
+    check("S2.1 Makefile 提供 FSOPS.EXE 与 fsops-test 目标",
+          "FSOPS_PE := $(BUILD)/FSOPS.EXE" in mk and
+          "user/fsops_demo.c" in mk and "fsops-test" in mk and
+          "--profile fsops" in mk)
+    check("S2.1 掉电框架登记 fsops profile 与宿主字节复核",
+          '"fsops"' in pep and "FS_WRITE_OK" in pep and "FS_REBOOT_OK" in pep and
+          "host_contains" in pep and "G       TXT" in pep)
+
+
 def main():
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     check_elf(os.path.join(base, "build/boot32.elf"), False,
@@ -1322,10 +1412,11 @@ def main():
     check_pe_user_write(base)
     check_win32_file_api(base)
     check_stage20(base)
+    check_stage21(base)
     check_hosttests(base)
 
     print("=" * 62)
-    print("Fhzfhos Stage2.0 验证（多级路径/目录操作/删除改名截断/fd占用；含历史回归）")
+    print("Fhzfhos Stage2.1 验证（fs 命名空间系统调用 + PE/Win32 目录与截断；含历史回归）")
     print("=" * 62)
     passed = 0
     for name, ok, detail in results:

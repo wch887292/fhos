@@ -219,6 +219,21 @@ w32-persist-test: $(BUILD)/fhos.img $(W32FILE_PE)
 	$(PYTHON) tools/pe_persist_test.py --profile win32 \
 	    --img $(BUILD)/fhos.img --pe $(W32FILE_PE)
 
+# ---- Stage2.1：PE 命名空间操作（目录/删除/改名/截断/chdir）掉电回环 ----
+FSOPS_PE := $(BUILD)/FSOPS.EXE
+
+$(FSOPS_PE): user/fsops_demo.c | $(BUILD)
+	$(MINGW) -nostartfiles -O2 -Wall \
+	    -Wl,--entry,_start -Wl,--subsystem,console \
+	    -Wl,--image-base,0x8000000000 \
+	    -o $@ $< -lkernel32
+	@echo "[ok] FSOPS.EXE $$(stat -c%s $@) bytes (mingw PE32+ namespace ops)"
+
+.PHONY: fsops-test
+fsops-test: $(BUILD)/fhos.img $(FSOPS_PE)
+	$(PYTHON) tools/pe_persist_test.py --profile fsops \
+	    --img $(BUILD)/fhos.img --pe $(FSOPS_PE)
+
 clean:
 	rm -rf $(BUILD)
 # 6MB 映像的同一份代码：验证"映像可以超过 2MB"（Stage1.8.2）

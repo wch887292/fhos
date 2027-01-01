@@ -11,6 +11,7 @@
 #include "thread.h"
 #include "usermode.h"
 #include "vfs.h"
+#include "fs.h"
 #include "gfx.h"
 
 extern void syscall_entry(void);
@@ -235,6 +236,9 @@ static int sc_read_str(u64 *pml4, u64 va, char *out, u32 max)
     return 0;
 }
 
+/* Stage2.1：最近一次 fs_* 负错误码（单内核会话；多进程后挪进 PCB/TEB） */
+static int g_fs_last_err = 0;
+
 static u64 nt_file_open(u64 a, u64 b, u64 c, u64 d, u64 e)
 {
     struct process *p = proc_current();
@@ -298,7 +302,7 @@ static u64 nt_file_seek(u64 a, u64 b, u64 c, u64 d, u64 e)
 static u64 nt_file_writeout(u64 a, u64 b, u64 c, u64 d, u64 e)
 {
     struct process *p = proc_current();
-    char name[VFS_NAME_MAX + 4];
+    char name[64];
     u32 len = (u32)c;
     u8 *tmp;
     int rc;
@@ -316,10 +320,12 @@ static u64 nt_file_writeout(u64 a, u64 b, u64 c, u64 d, u64 e)
 
     if (win32_uread(p->pml4, b, tmp, len) != 0) { pmm_free_2m(tmp); return (u64)-1; }
 
-    rc = fat32_write_file(name, tmp, len);
+    /* Stage2.1：走 fs 路径层，支持 "DIR/FILE" 与占用/类型错误码 */
+    rc = fs_write(name, tmp, len);
     pmm_free_2m(tmp);
+    if (rc != FS_OK) g_fs_last_err = rc;
     klog("file: writeout '%s' %u bytes rc=%d", name, (u32)len, rc);
-    return (rc == 0) ? (u64)len : (u64)-4;
+    return (rc == FS_OK) ? (u64)len : (u64)-4;
 }
 
 /* 追加写：整段交给 fat32_append_file，不存在就新建。
@@ -327,7 +333,7 @@ static u64 nt_file_writeout(u64 a, u64 b, u64 c, u64 d, u64 e)
 static u64 nt_file_append(u64 a, u64 b, u64 c, u64 d, u64 e)
 {
     struct process *p = proc_current();
-    char name[VFS_NAME_MAX + 4];
+    char name[64];
     u32 len = (u32)c;
     u8 *tmp;
     int rc;
@@ -343,23 +349,111 @@ static u64 nt_file_append(u64 a, u64 b, u64 c, u64 d, u64 e)
     memset(tmp, 0, PAGE_2M);
     if (win32_uread(p->pml4, b, tmp, len) != 0) { pmm_free_2m(tmp); return (u64)-1; }
 
-    rc = fat32_append_file(name, tmp, len);
+    rc = fs_append(name, tmp, len);
     pmm_free_2m(tmp);
+    if (rc != FS_OK) g_fs_last_err = rc;
     klog("file: append '%s' %u bytes rc=%d", name, (u32)len, rc);
-    return (rc == 0) ? (u64)len : (u64)-4;
+    return (rc == FS_OK) ? (u64)len : (u64)-4;
 }
 
 static u64 nt_file_size(u64 a, u64 b, u64 c, u64 d, u64 e)
 {
     struct process *p = proc_current();
     struct vnode vn;
-    char name[VFS_NAME_MAX + 4];
+    char name[64];
+    int rc;
 
     (void)b; (void)c; (void)d; (void)e;
     if (!p || !a) return (u64)-1;
     if (sc_read_str(p->pml4, a, name, sizeof(name)) != 0) return (u64)-1;
-    if (fat32_lookup(fat32_root_cluster(), name, &vn) != 0) return (u64)-1;
+    rc = fs_stat(name, &vn);
+    if (rc != FS_OK) { g_fs_last_err = rc; return (u64)-1; }
     return vn.size;
+}
+
+/* ---------- Stage2.1：命名空间操作（65-71） ----------
+ * 统一 ABI：成功返回 0；失败返回 (u64)-1，并把 fs_* 负错误码记入
+ * g_fs_last_err，用户态用 SYS_FS_LASTERR 取，再映射成 Win32 GetLastError。
+ *
+ * TODO(进程化)：当前错误码是内核全局单份；用户态 PE 串行执行所以成立，
+ * 多进程并发后应挪进 struct process（或线程 TEB）。 */
+
+static u64 fs_path1(u64 va, char *buf, u32 sz)
+{
+    struct process *p = proc_current();
+    if (!p || !va) return -1;
+    return sc_read_str(p->pml4, va, buf, sz);
+}
+
+static u64 fs_done(int rc)
+{
+    if (rc == FS_OK) { g_fs_last_err = 0; return 0; }
+    g_fs_last_err = rc;
+    return (u64)-1;
+}
+
+static u64 nt_fs_mkdir(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    char path[64];
+    (void)b; (void)c; (void)d; (void)e;
+    if (fs_path1(a, path, sizeof(path)) != 0) return (u64)-1;
+    return fs_done(fs_mkdir(path));
+}
+
+static u64 nt_fs_rmdir(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    char path[64];
+    (void)b; (void)c; (void)d; (void)e;
+    if (fs_path1(a, path, sizeof(path)) != 0) return (u64)-1;
+    return fs_done(fs_rmdir(path));
+}
+
+static u64 nt_fs_unlink(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    char path[64];
+    (void)b; (void)c; (void)d; (void)e;
+    if (fs_path1(a, path, sizeof(path)) != 0) return (u64)-1;
+    return fs_done(fs_unlink(path));
+}
+
+static u64 nt_fs_rename(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    char oldp[64], newp[64];
+    struct process *p = proc_current();
+    (void)c; (void)d; (void)e;
+    if (!p || !a || !b) return (u64)-1;
+    if (sc_read_str(p->pml4, a, oldp, sizeof(oldp)) != 0) return (u64)-1;
+    if (sc_read_str(p->pml4, b, newp, sizeof(newp)) != 0) return (u64)-1;
+    return fs_done(fs_rename(oldp, newp));
+}
+
+static u64 nt_fs_truncate(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    char path[64];
+    (void)c; (void)d; (void)e;
+    if (fs_path1(a, path, sizeof(path)) != 0) return (u64)-1;
+    return fs_done(fs_truncate(path, (u64)b));
+}
+
+static u64 nt_fs_chdir(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    char path[64];
+    (void)b; (void)c; (void)d; (void)e;
+    if (fs_path1(a, path, sizeof(path)) != 0) return (u64)-1;
+    return fs_done(fs_chdir(path));
+}
+
+/* 按已打开 fd 截断（Win32 SetEndOfFile 语义：句柄保持打开） */
+static u64 nt_fs_ftruncate(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)c; (void)d; (void)e;
+    return fs_done(fs_ftruncate((int)a, (u64)b));
+}
+
+static u64 nt_fs_lasterr(u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    return (u64)(long long)g_fs_last_err;   /* 负数按 64 位补码返回 */
 }
 
 /* ---------- Stage1.8.7：目录遍历 ----------
@@ -828,6 +922,14 @@ static sys_fn sys_table[] = {
     [SYS_GDI_SETBKMODE]    = nt_gdi_setbkmode,
     [SYS_GDI_TEXTOUT]      = nt_gdi_textout,
     [SYS_GDI_SETBKCOLOR]   = nt_gdi_setbkcolor,
+    [SYS_FS_MKDIR]         = nt_fs_mkdir,
+    [SYS_FS_RMDIR]         = nt_fs_rmdir,
+    [SYS_FS_UNLINK]        = nt_fs_unlink,
+    [SYS_FS_RENAME]        = nt_fs_rename,
+    [SYS_FS_TRUNCATE]      = nt_fs_truncate,
+    [SYS_FS_CHDIR]         = nt_fs_chdir,
+    [SYS_FS_LASTERR]       = nt_fs_lasterr,
+    [SYS_FS_FTRUNCATE]     = nt_fs_ftruncate,
 };
 
 #define SYS_COUNT (sizeof(sys_table) / sizeof(sys_table[0]))

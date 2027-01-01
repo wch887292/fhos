@@ -69,6 +69,7 @@ int fs_rmdir(const char *path);
 int fs_unlink(const char *path);
 int fs_rename(const char *oldpath, const char *newpath);
 int fs_truncate(const char *path, u64 newsize);
+int fs_ftruncate(int fd, u64 newsize);   /* Stage2.1：按已打开句柄截断 */
 int fs_write(const char *path, const u8 *data, u32 len);   /* 覆盖写 */
 int fs_append(const char *path, const u8 *data, u32 len);  /* 真追加 */
 int fs_stat(const char *path, struct vnode *out);

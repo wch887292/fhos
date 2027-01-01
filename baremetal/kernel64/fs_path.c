@@ -9,6 +9,7 @@
  * ============================================================ */
 
 #include "fs.h"
+#include "vfs.h"
 
 static u32  cwd_cluster = 0;
 static char cwd_path[128] = "\\";
@@ -387,6 +388,26 @@ int fs_truncate(const char *path, u64 newsize)
     if (vfs_name_busy(parent, base)) return FS_ERR_BUSY;
 
     return fat_to_fs(fat32_truncate_dir(parent, base, newsize));
+}
+
+/* Stage2.1：按打开的 fd 截断（对应 Win32 SetEndOfFile）。
+ * 调用方自己持有该句柄，因此不做"名字被占用"拒绝；落盘后同步 vnode
+ * 大小，并把超过新长度的文件偏移收回到 EOF。 */
+int fs_ftruncate(int fd, u64 newsize)
+{
+    struct file *f = vfs_fd_get(fd);
+    int rc;
+
+    if (!f || !f->node) return FS_ERR_INVAL;
+    if (f->node->type != VNODE_FILE) return FS_ERR_ISDIR;
+
+    rc = fat_to_fs(fat32_truncate_dir(f->node->parent_cluster,
+                                      f->node->name, newsize));
+    if (rc != FS_OK) return rc;
+
+    f->node->size = newsize;
+    if (f->offset > newsize) f->offset = newsize;
+    return FS_OK;
 }
 
 int fs_write(const char *path, const u8 *data, u32 len)

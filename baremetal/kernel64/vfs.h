@@ -73,6 +73,7 @@ int  vfs_seek(int fd, u64 offset);
 int  vfs_close(int fd);
 u64  vfs_size(int fd);
 u64  vfs_tell(int fd);                     /* 当前偏移（fseek 用） */
+struct file *vfs_fd_get(int fd);           /* Stage2.1：按 fd 取打开文件 */
 
 /* Stage2.0：目录下该名字是否仍被打开的 fd 占用 */
 int  vfs_name_busy(u32 dir_cluster, const char *name);
