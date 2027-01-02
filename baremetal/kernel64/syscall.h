@@ -84,6 +84,7 @@ struct fhos_input_msg {
 };
 
 void sys_gdi_reset(u32 pid);   /* 进程退出时清 GDI 状态 */
+void sys_gdi_set_window_mode(int on);  /* Stage2.2f1b：PE GDI 重定向到窗口表面 */
 
 void syscall_init(void);
 

@@ -90,7 +90,7 @@ void surf_char(struct surf *s, s32 x, s32 y, char ch, u32 fg, u32 bg)
             s32 px = x + (s32)col;
             int on = (bits >> (7 - col)) & 1;
             u32 c;
-            if (!on && bg == 0xFF000000u) continue;  /* 透明背景约定 */
+            if (!on && bg == SURF_TRANSPARENT) continue;  /* 透明背景 */
             if (px < 0 || px >= s->w) continue;
             c = on ? fg : bg;
             s->px[(u32)py * s->pitch4 + (u32)px] = c;

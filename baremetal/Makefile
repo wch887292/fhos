@@ -70,7 +70,8 @@ KERNEL64_C := kernel64/kmain64.c kernel64/console.c kernel64/serial.c \
               kernel64/umsched.c kernel64/pe.c kernel64/win32.c \
               kernel64/wm.c \
               kernel64/gfx.c \
-              kernel64/surf.c
+              kernel64/surf.c \
+              kernel64/wincomp.c
 KERNEL64_OBJS := $(patsubst %.S,$(BUILD)/%.o,$(KERNEL64_S)) \
                  $(patsubst %.c,$(BUILD)/%.o,$(KERNEL64_C)) \
                  $(USER_BLOB) $(HEAP_BLOB) $(FHCRT_BLOB)
@@ -319,6 +320,21 @@ fsbound-test: $(BUILD)/fhos.img $(FSBIG_PE)
 .PHONY: surf-test
 surf-test: $(BUILD)/fhos.img
 	$(PYTHON) tools/surf_comp_test.py --img $(BUILD)/fhos.img
+
+# ---- Stage2.2f1b：PE GDI 重定向到窗口表面 + ReleaseDC 合成 ----
+WND_PE := $(BUILD)/WND.EXE
+
+$(WND_PE): user/wnd_demo.c | $(BUILD)
+	$(MINGW) -nostartfiles -O2 -Wall \
+	    -Wl,--entry,_start -Wl,--subsystem,console \
+	    -Wl,--image-base,0x8000000000 \
+	    -o $@ $< -lgdi32 -luser32 -lkernel32
+	@echo "[ok] WND.EXE $$(stat -c%s $@) bytes (client-surface window PE)"
+
+.PHONY: wnd-test
+wnd-test: $(BUILD)/fhos.img $(WND_PE)
+	$(PYTHON) tools/wnd_comp_test.py \
+	    --img $(BUILD)/fhos.img --pe $(WND_PE)
 
 clean:
 	rm -rf $(BUILD)

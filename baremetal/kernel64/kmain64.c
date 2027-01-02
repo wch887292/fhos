@@ -27,6 +27,7 @@ static int  boot_gui  = 0;
 static int  boot_mouse = 1;
 static int  boot_persist = 0;   /* BOOT.CFG persist=1：跑写盘掉电自检 */
 static int  boot_surfdemo = 0; /* Stage2.2f1：桌面 + 离屏表面合成自检 */
+static int  boot_pewindow = 0; /* Stage2.2f1b：autorun PE 合成进桌面窗口 */
 static char boot_autorun[32];  /* BOOT.CFG autorun=NAME.EXE：开机自动跑 PE */
 
 void klog(const char *fmt, ...)
@@ -658,6 +659,7 @@ void kmain64(void)
     boot_mouse = cfg_flag("mouse", 1);
     boot_persist = cfg_flag("persist", 0);
     boot_surfdemo = cfg_flag("surfdemo", 0);
+    boot_pewindow = cfg_flag("pewindow", 0);
     cfg_str("autorun", boot_autorun, sizeof(boot_autorun));
     if (boot_cfg_text[0])
         klog("boot: BOOT.CFG found (%u bytes) gui=%d mouse=%d",
@@ -697,7 +699,18 @@ void kmain64(void)
     if (boot_autorun[0]) {
         int arc;
         klog("autorun: %s", boot_autorun);
+
+        /* Stage2.2f1b：先把 wm 桌面画出来，再让 PE 的 GDI 重定向进窗口表面，
+         * ReleaseDC 时合成到桌面之上。PE 退出后关闭重定向，下面 wm_init 会
+         * 整屏重绘并进入交互桌面（与 Stage2.2d 的串行交接一致）。 */
+        if (boot_pewindow && boot_gui && gfx_ready()) {
+            klog("boot: pewindow=1, composite autorun PE into a desktop window");
+            wm_init();
+            sys_gdi_set_window_mode(1);
+        }
+
         arc = umsched_run_pe(boot_autorun);
+        sys_gdi_set_window_mode(0);
         klog("autorun: %s finished rc=%d", boot_autorun, arc);
     }
 

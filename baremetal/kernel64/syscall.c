@@ -14,6 +14,7 @@
 #include "fs.h"
 #include "gfx.h"
 #include "keyboard.h"
+#include "wincomp.h"
 
 extern void syscall_entry(void);
 
@@ -744,6 +745,15 @@ void sys_gdi_reset(u32 pid)
 {
     if (g_gdi.pid == pid)
         g_gdi.pid = 0;
+    wincomp_release(pid);
+}
+
+/* Stage2.2f1b：kmain 在 PE 窗口会话前后开关窗口合成重定向。 */
+void sys_gdi_set_window_mode(int on)
+{
+    wincomp_set_enabled(on);
+    if (!on)
+        wincomp_release(g_gdi.pid);
 }
 
 static u64 nt_gdi_getdc(u64 a, u64 b, u64 c, u64 d, u64 e)
@@ -757,7 +767,11 @@ static u64 nt_gdi_getdc(u64 a, u64 b, u64 c, u64 d, u64 e)
 
 static u64 nt_gdi_releasedc(u64 a, u64 b, u64 c, u64 d, u64 e)
 {
+    struct process *p = proc_current();
     (void)a; (void)b; (void)c; (void)d; (void)e;
+    /* Stage2.2f1b：PE 一帧结束（GetDC...ReleaseDC）时把窗口表面合成上屏。 */
+    if (p && wincomp_enabled())
+        wincomp_present(p->pid, p->name);
     return 1;
 }
 
@@ -796,7 +810,14 @@ static u64 nt_gdi_fillrect(u64 a, u64 b, u64 c, u64 d, u64 e)
     else
         colorref = 0x00C0C0C0u;       /* 无法识别的画刷用灰，不假装成功 */
 
-    gfx_fill_rect(x, y, w, h, colorref_to_rgb(colorref));
+    {
+        u32 rgb = colorref_to_rgb(colorref);
+        struct surf *ws = wincomp_enabled() ? wincomp_surface(p->pid) : NULL;
+        if (ws)
+            surf_fill_rect(ws, x, y, w, h, rgb);   /* 客户区坐标 + 裁剪 */
+        else
+            gfx_fill_rect(x, y, w, h, rgb);
+    }
     return 1;
 }
 
@@ -853,11 +874,18 @@ static u64 nt_gdi_textout(u64 a, u64 b, u64 c, u64 d, u64 e)
 
     fg = colorref_to_rgb(g_gdi.text_color);
     if (g_gdi.bk_mode == GDI_BK_TRANSPARENT)
-        bg = GFX_TRANSPARENT;
+        bg = SURF_TRANSPARENT;
     else
         bg = colorref_to_rgb(g_gdi.bk_color);
 
-    gfx_text((s32)b, (s32)c, text, fg, bg);
+    {
+        struct surf *ws = wincomp_enabled() ? wincomp_surface(p->pid) : NULL;
+        if (ws)
+            surf_text(ws, (s32)b, (s32)c, text, fg, bg);
+        else
+            gfx_text((s32)b, (s32)c, text, fg,
+                     g_gdi.bk_mode == GDI_BK_TRANSPARENT ? GFX_TRANSPARENT : bg);
+    }
     return 1;
 }
 

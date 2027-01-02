@@ -949,12 +949,15 @@ def check_stage189(base):
               "[SYS_GDI_GETDC]", "[SYS_GDI_RELEASEDC]", "[SYS_GDI_CREATEBRUSH]",
               "[SYS_GDI_FILLRECT]", "[SYS_GDI_SETTEXTCOLOR]", "[SYS_GDI_SETBKMODE]",
               "[SYS_GDI_TEXTOUT]", "[SYS_GDI_SETBKCOLOR]"]))
-    check("S1.8.9 FillRect 读 RECT 并调用真实 gfx_fill_rect",
+    check("S1.8.9 FillRect 读 RECT 并落到 gfx/surf 真实填充",
           "win32_uread(p->pml4, b, rc, sizeof(rc))" in sc and
-          "gfx_fill_rect(x, y, w, h, colorref_to_rgb(colorref))" in sc)
-    check("S1.8.9 TextOutA 读用户字符串并接 gfx_text",
+          "colorref_to_rgb(colorref)" in sc and
+          "gfx_fill_rect(x, y, w, h, rgb)" in sc and
+          "surf_fill_rect(ws, x, y, w, h, rgb)" in sc)
+    check("S1.8.9 TextOutA 读用户字符串并接 gfx_text/surf_text",
           "sc_read_str(p->pml4, d, text, sizeof(text))" in sc and
-          "gfx_text((s32)b, (s32)c, text, fg, bg)" in sc)
+          "gfx_text((s32)b, (s32)c, text, fg," in sc and
+          "surf_text(ws, (s32)b, (s32)c, text, fg, bg)" in sc)
     check("S1.8.9 COLORREF 按 0x00BBGGRR 转 RGB",
           "c & 0xFF" in sc and "(c >> 8)" in sc and "(c >> 16)" in sc)
     check("S1.8.9 画刷句柄高 8 位标记且不覆盖低 24 位颜色",
@@ -1639,6 +1642,45 @@ def check_stage22f1(base):
                "red-block", "green-block", "taskbar")))
 
 
+def check_stage22f1b(base):
+    """Stage2.2f1b：PE GDI 重定向到窗口表面 + ReleaseDC 合成呈现"""
+    wc_h = _src(base, "kernel64/wincomp.h")
+    wc_c = _src(base, "kernel64/wincomp.c")
+    sc = _src(base, "kernel64/syscall.c")
+    km = _src(base, "kernel64/kmain64.c")
+    mk = open(os.path.join(base, "Makefile"), encoding="utf-8").read()
+    demo = _src(base, "user/wnd_demo.c")
+    ct = open(os.path.join(base, "tools/wnd_comp_test.py"), encoding="utf-8").read()
+
+    check("S2.2f1b wincomp 定义固定几何的客户区表面与 present/release 接口",
+          all(t in wc_h for t in
+              ("WINCOMP_CW", "WINCOMP_CH", "wincomp_surface",
+               "wincomp_present", "wincomp_release", "wincomp_set_enabled")))
+    check("S2.2f1b 用 2MB 物理页建 surf，present 画标题/外框并 blit 客户区",
+          "pmm_alloc_2m()" in wc_c and "surf_init(" in wc_c and
+          "gfx_fill_rect(" in wc_c and "gfx_blit_pixels(" in wc_c and
+          "pmm_free_2m(" in wc_c)
+    check("S2.2f1b FillRect/TextOut 按 pid 表面重定向，ReleaseDC 触发合成",
+          "wincomp_surface(p->pid)" in sc and "surf_fill_rect(" in sc and
+          "surf_text(" in sc and "wincomp_present(p->pid" in sc and
+          "wincomp_release(pid)" in sc and "sys_gdi_set_window_mode" in sc)
+    check("S2.2f1b kmain 提供 pewindow 开关：先 wm_init 桌面再跑 autorun，退出关重定向",
+          "boot_pewindow" in km and "pewindow" in km and
+          "wm_init();" in km and "sys_gdi_set_window_mode(1)" in km and
+          "sys_gdi_set_window_mode(0)" in km)
+    check("S2.2f1b WND.EXE 使用客户区相对坐标且不自画桌面/标题",
+          "WND_READY" in demo and "GetMessageA" in demo and
+          "ReleaseDC" in demo and "WND_KEY_OK" in demo and
+          "WND_EXIT" in demo and "0, 0, CW, CH" in demo)
+    check("S2.2f1b Makefile 纳入 wincomp.c/WND.EXE/wnd-test",
+          "kernel64/wincomp.c" in mk and "WND_PE" in mk and
+          "wnd-test" in mk and "tools/wnd_comp_test.py" in mk)
+    check("S2.2f1b 自动化断言标题/客户/红块/外框/任务栏，空格变绿并等回收 rc=0",
+          all(t in ct for t in
+              ("WND_READY", "WND_KEY_OK", "finished rc=0", "title-blue",
+               "red-block", "green-block", "taskbar", "sendkey(\"spc\")")))
+
+
 def main():
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     check_elf(os.path.join(base, "build/boot32.elf"), False,
@@ -1693,6 +1735,7 @@ def main():
     check_stage22e(base)
     check_fs_boundary(base)
     check_stage22f1(base)
+    check_stage22f1b(base)
     check_hosttests(base)
 
     print("=" * 62)
