@@ -476,7 +476,7 @@ static int input_fetch(struct process *p, u64 dst, u64 size)
     m.key   = (u32)(unsigned char)ke.ch;
     m.sc    = ke.sc;
     m.flags = (u32)(ke.shift ? 1u : 0) | (ke.ctrl ? 2u : 0) |
-              (ke.alt ? 4u : 0);
+              (ke.alt ? 4u : 0) | (ke.ext ? 8u : 0);
     m.x = 0; m.y = 0;                 /* 鼠标消息留下一刀 */
 
     if (win32_uwrite(p->pml4, dst, &m, sizeof(m)) != 0) return -1;

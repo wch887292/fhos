@@ -68,7 +68,7 @@ struct fhos_input_msg {
     u32 type;   /* 1=按下 2=松开 */
     u32 key;    /* 可打印 ASCII；功能键为 0 */
     u32 sc;
-    u32 flags;  /* bit0 shift / bit1 ctrl / bit2 alt */
+    u32 flags;  /* bit0 shift / bit1 ctrl / bit2 alt / bit3 E0扩展 */
     int x, y;
 };
 
@@ -1269,6 +1269,22 @@ void *memcpy(void *d, const void *s, size_t_f n)
     return d;
 }
 
+/* Stage2.2e：编辑框插入/删除的重叠移位会被编译器识别成 memmove。
+ * 用 volatile 访问避免本实现又被降级为对 memmove 的递归调用。 */
+void *memmove(void *d, const void *s, size_t_f n)
+{
+    volatile u8 *dp = (volatile u8 *)d;
+    volatile const u8 *sp = (volatile const u8 *)s;
+    size_t_f i;
+    if (dp == sp || n == 0) return d;
+    if (dp < sp) {
+        for (i = 0; i < n; i++) dp[i] = sp[i];
+    } else {
+        for (i = n; i > 0; i--) dp[i - 1] = sp[i - 1];
+    }
+    return d;
+}
+
 size_t_f strlen(const char *s)                    { return s_len(s); }
 int      strncmp(const char *a, const char *b, size_t_f n) { return s_cmp_n(a, b, n); }
 
@@ -1423,25 +1439,63 @@ struct fhos_msg {
     struct fhos_point pt;
 };
 
+/* Stage2.2e：set-1 扫描码 -> Windows 虚拟键码（VK）。
+ * ext=1 表示带 0xE0 前缀（方向键/Delete 等扩展键）。可打印字母数字
+ * 由字符推导大写 VK；无法识别时兜底返回扫描码（明确不是标准 VK）。 */
+static u32 fhos_vk(u32 sc, int ext, u32 ch)
+{
+    if (ext) {
+        switch (sc) {
+        case 0x4B: return 0x25u; /* VK_LEFT  */
+        case 0x48: return 0x26u; /* VK_UP    */
+        case 0x4D: return 0x27u; /* VK_RIGHT */
+        case 0x50: return 0x28u; /* VK_DOWN  */
+        case 0x53: return 0x2Eu; /* VK_DELETE*/
+        case 0x47: return 0x24u; /* VK_HOME  */
+        case 0x4F: return 0x23u; /* VK_END   */
+        case 0x49: return 0x21u; /* VK_PRIOR */
+        case 0x51: return 0x22u; /* VK_NEXT  */
+        case 0x1C: return 0x0Du; /* 小键盘回车 */
+        default: break;
+        }
+    }
+    switch (sc) {
+    case 0x01: return 0x1Bu; /* VK_ESCAPE */
+    case 0x0E: return 0x08u; /* VK_BACK   */
+    case 0x0F: return 0x09u; /* VK_TAB    */
+    case 0x1C: return 0x0Du; /* VK_RETURN */
+    case 0x39: return 0x20u; /* VK_SPACE  */
+    case 0x4B: return 0x25u; /* 无 E0 时的数字键盘 4 */
+    default: break;
+    }
+    if (ch >= 'a' && ch <= 'z') return ch - 'a' + 'A';
+    if (ch >= 'A' && ch <= 'Z') return ch;
+    if (ch >= '0' && ch <= '9') return ch;
+    return sc;
+}
+
 static void fhos_fill_msg(struct fhos_msg *m, const struct fhos_input_msg *e)
 {
     unsigned i;
+    int ext = (e->flags & 8u) ? 1 : 0;
     /* fhcrt 为无库 PE（无 memset 导入），手写清零 */
     for (i = 0; i < sizeof(*m); i++)
         ((unsigned char *)m)[i] = 0;
     m->time  = (u32)fc_sys(SYS_FC_TICKS, 0, 0, 0);
-    /* lParam 低字节放扫描码，高位放 shift/ctrl/alt 状态 */
-    m->lParam = (i64)(e->sc & 0xffu) | ((u64)(e->flags & 7u) << 24);
+    /* Win32 lParam：16-23 扫描码，24 扩展键位，28-30 放 shift/ctrl/alt */
+    m->lParam = (i64)((u64)(e->sc & 0xffu) << 16) |
+                (ext ? ((i64)1 << 24) : 0) |
+                ((i64)(e->flags & 7u) << 28);
 
     if (e->type == 2u) {                 /* 松开 */
         m->message = WM_KEYUP;
-        m->wParam  = e->key ? (u64)e->key : (u64)e->sc;
-    } else if (e->key) {                /* 可打印按下 -> 字符 */
+        m->wParam  = fhos_vk(e->sc, ext, e->key);
+    } else if (e->key) {                /* 可打印/控制字符按下 -> WM_CHAR */
         m->message = WM_CHAR;
         m->wParam  = e->key;
     } else {                            /* 功能键按下 */
         m->message = WM_KEYDOWN;
-        m->wParam  = e->sc;
+        m->wParam  = fhos_vk(e->sc, ext, 0);
     }
 }
 

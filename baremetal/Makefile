@@ -285,6 +285,21 @@ handoff-test: $(BUILD)/fhos.img $(MSG_PE)
 	$(PYTHON) tools/pe_wm_handoff_test.py \
 	    --img $(BUILD)/fhos.img --pe $(MSG_PE)
 
+# ---- Stage2.2e：完整键盘（VK/E0）+ 可编辑文本框 PE ----
+EDIT_PE := $(BUILD)/EDIT.EXE
+
+$(EDIT_PE): user/edit_demo.c | $(BUILD)
+	$(MINGW) -nostartfiles -O2 -Wall \
+	    -Wl,--entry,_start -Wl,--subsystem,console \
+	    -Wl,--image-base,0x8000000000 \
+	    -o $@ $< -lgdi32 -luser32 -lkernel32
+	@echo "[ok] EDIT.EXE $$(stat -c%s $@) bytes (editable textbox PE)"
+
+.PHONY: edit-test
+edit-test: $(BUILD)/fhos.img $(EDIT_PE)
+	$(PYTHON) tools/edit_pe_test.py \
+	    --img $(BUILD)/fhos.img --pe $(EDIT_PE)
+
 clean:
 	rm -rf $(BUILD)
 # 6MB 映像的同一份代码：验证"映像可以超过 2MB"（Stage1.8.2）

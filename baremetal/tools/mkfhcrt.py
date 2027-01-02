@@ -20,7 +20,7 @@ EXPORT_NAMES = [
     "__set_app_type", "__setusermatherr", "_acmdln", "_amsg_exit",
     "_cexit", "_commode", "_errno", "_fmode", "_initterm", "_lock",
     "_onexit", "_unlock", "abort", "calloc", "exit", "fprintf", "fputc",
-    "free", "fwrite", "localeconv", "malloc", "memcpy", "signal",
+    "free", "fwrite", "localeconv", "malloc", "memcpy", "memmove", "signal",
     "strerror", "strlen", "strncmp", "vfprintf", "wcslen",
     # ---- 文件 I/O（Stage1.8.6）----
     "fopen", "fclose", "fread", "fseek", "ftell", "fflush", "rewind",

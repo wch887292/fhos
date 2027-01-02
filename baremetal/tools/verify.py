@@ -1025,8 +1025,8 @@ def check_stage19(base):
           "struct kbd_event" in kh and "u8   pressed;" in kh and
           "u8   shift;" in kh and "char ch;" in kh)
     check("S1.9 键盘宽松/按下都入事件队列",
-          "int down = (sc & 0x80) ? 0 : 1;" in kc and
-          "kbd_push_event(code, down, c)" in kc and
+          "(sc & 0x80)" in kc and
+          "kbd_push_event(code, down, c, ext)" in kc and
           "keyboard_poll_event" in kc)
 
     check("S1.9 WM 对外接口齐备",
@@ -1527,6 +1527,45 @@ def check_stage22d(base):
                "dist(wm_c, GREEN)", "mouse=1")))
 
 
+def check_stage22e(base):
+    """Stage2.2e：完整键盘（E0 扩展/VK）+ 可编辑文本框 PE"""
+    kh = _src(base, "kernel64/keyboard.h")
+    kc = _src(base, "kernel64/keyboard.c")
+    sc = _src(base, "kernel64/syscall.c")
+    fc = _src(base, "user/fhcrt.c")
+    mkrt = _src(base, "tools/mkfhcrt.py")
+    demo = _src(base, "user/edit_demo.c")
+    mk = open(os.path.join(base, "Makefile"), encoding="utf-8").read()
+    et = open(os.path.join(base, "tools/edit_pe_test.py"), encoding="utf-8").read()
+
+    check("S2.2e kbd_event 带 ext 扩展键标志", "u8   ext;" in kh)
+    check("S2.2e 键盘 IRQ 维护 0xE0 前缀状态机",
+          "0xE0" in kc and "e0_prefix" in kc and "kbd_push_event(code, down, c, ext)" in kc)
+    check("S2.2e E0 编辑簇不再误翻译成小键盘数字",
+          "code >= 0x47 && code <= 0x53" in kc and "c = 0;" in kc)
+    check("S2.2e 73/74 消息 flags bit3 透传扩展位",
+          "ke.ext ? 8u : 0" in sc)
+
+    check("S2.2e fhcrt 实现 set1->VK（方向/Delete/回车/退格）",
+          "fhos_vk" in fc and "0x25u" in fc and "0x27u" in fc and
+          "0x2Eu" in fc and "0x0Du" in fc and "0x08u" in fc)
+    check("S2.2e WM_KEYDOWN/UP 的 wParam 使用 VK 而非裸扫描码",
+          "m->wParam  = fhos_vk(" in fc)
+    check("S2.2e fhcrt 提供 memmove（编辑缓冲重叠移位）并导出",
+          "void *memmove(" in fc and '"memmove"' in mkrt)
+
+    check("S2.2e EDIT.EXE 支持插入/退格/Delete/左右移动/回车提交",
+          all(t in demo for t in
+              ("ed_insert", "ed_backspace", "ed_delete", "VK_LEFT",
+               "VK_RIGHT", "EDIT_RESULT:", "'\\b'", "'\\n'")))
+    check("S2.2e Makefile 提供 edit-test",
+          "edit-test" in mk and "tools/edit_pe_test.py" in mk and "EDIT.EXE" in mk)
+    check("S2.2e 自动化覆盖退格、E0 左方向键、回车与提交断言",
+          all(t in et for t in
+              ('"backspace"', '"left"', '"ret"', "EDIT_RESULT:abd",
+               "EDIT_RESULT:abc", "EDIT_READY", "EDIT_EXIT")))
+
+
 def main():
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     check_elf(os.path.join(base, "build/boot32.elf"), False,
@@ -1578,6 +1617,7 @@ def main():
     check_stage22b(base)
     check_stage22c(base)
     check_stage22d(base)
+    check_stage22e(base)
     check_hosttests(base)
 
     print("=" * 62)

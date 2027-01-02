@@ -78,7 +78,7 @@ struct fhos_input_msg {
     u32 type;   /* 1=键按下 2=键松开（预留 3=鼠标移动 4=按钮） */
     u32 key;    /* 可打印字符 ASCII；功能键为 0（看 sc） */
     u32 sc;     /* PC set-1 scancode（已去 0x80） */
-    u32 flags;  /* bit0 shift / bit1 ctrl / bit2 alt */
+    u32 flags;  /* bit0 shift / bit1 ctrl / bit2 alt / bit3 E0扩展键 */
     s32 x;      /* 预留：鼠标坐标 */
     s32 y;
 };

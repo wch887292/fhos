@@ -11,6 +11,7 @@ static int shift_down = 0;
 static int caps_lock  = 0;
 static int ctrl_down  = 0;
 static int alt_down   = 0;
+static int e0_prefix  = 0;   /* Stage2.2e：上一字节是 0xE0 扩展前缀 */
 
 /* Stage1.9：给窗口管理器用的原始按键事件（含按下/松开） */
 static volatile struct kbd_event kbd_ev[KBD_EV_SIZE];
@@ -43,7 +44,7 @@ static void kbd_push(char c)
     }
 }
 
-static void kbd_push_event(u8 sc, int down, char ch)
+static void kbd_push_event(u8 sc, int down, char ch, int ext)
 {
     u32 next = (kbd_ev_head + 1) % KBD_EV_SIZE;
     if (next == kbd_ev_tail) return;          /* 满则丢弃新事件 */
@@ -54,6 +55,7 @@ static void kbd_push_event(u8 sc, int down, char ch)
         e->shift   = (u8)(shift_down ? 1 : 0);
         e->ctrl    = (u8)(ctrl_down  ? 1 : 0);
         e->alt     = (u8)(alt_down   ? 1 : 0);
+        e->ext     = (u8)(ext ? 1 : 0);
         e->ch      = ch;
     }
     kbd_ev_head = next;
@@ -73,21 +75,43 @@ static char kbd_translate(u8 sc)
 
 void keyboard_on_irq(void)
 {
-    u8 sc = inb(0x60);           /* 同时完成控制器应答 */
+    u8 raw = inb(0x60);          /* 同时完成控制器应答 */
+
+    /* E0 是扩展键前缀（方向键/Delete/小键盘回车等），单独成字节，
+     * 置位后等下一个扫描码并随事件带出，本字节不入队。 */
+    if (raw == 0xE0) { e0_prefix = 1; return; }
+
+    int ext  = e0_prefix;
+    e0_prefix = 0;
+
+    u8 sc = raw;
     int down = (sc & 0x80) ? 0 : 1;
     u8  code = (u8)(sc & 0x7F);
     char c = 0;
 
     /* 修饰键状态跟踪（按下与松开都要处理） */
-    if (code == 0x2A || code == 0x36) { shift_down = down; kbd_push_event(code, down, 0); return; }
-    if (code == 0x1D)                 { ctrl_down  = down; kbd_push_event(code, down, 0); return; }
-    if (code == 0x38)                 { alt_down   = down; kbd_push_event(code, down, 0); return; }
-    if (code == 0x3A && down) { caps_lock = !caps_lock; kbd_push_event(code, down, 0); return; }
+    if (code == 0x2A || code == 0x36) { shift_down = down; kbd_push_event(code, down, 0, ext); return; }
+    if (code == 0x1D)                 { ctrl_down  = down; kbd_push_event(code, down, 0, ext); return; }
+    if (code == 0x38)                 { alt_down   = down; kbd_push_event(code, down, 0, ext); return; }
+    if (code == 0x3A && down) { caps_lock = !caps_lock; kbd_push_event(code, down, 0, ext); return; }
 
-    if (down) c = kbd_translate(code);
+    if (down) {
+        c = kbd_translate(code);
+        if (ext) {
+            /* E0 扩展簇改变了部分扫描码含义：0x47..0x53 在普通表上是
+             * 小键盘数字，但带 E0 时是 Home/方向/Delete 等编辑键，
+             * 不能当成可打印字符，交给上层按 VK_KEYDOWN 处理。 */
+            if (code >= 0x47 && code <= 0x53)
+                c = 0;
+            else if (code == 0x1C)
+                c = '\n';   /* 小键盘回车 */
+            else if (code == 0x35)
+                c = '/';    /* 小键盘除号 */
+        }
+    }
 
     /* Stage1.9：所有键（含功能键、方向键、松开）都进事件队列，供 WM 使用 */
-    kbd_push_event(code, down, c);
+    kbd_push_event(code, down, c, ext);
 
     /* 控制台命令行只吃"按下 + 可打印字符"，保持原有行为不变 */
     if (down && c != 0) kbd_push(c);
@@ -112,6 +136,7 @@ int keyboard_poll_event(struct kbd_event *ev)
         ev->shift   = kbd_ev[kbd_ev_tail].shift;
         ev->ctrl    = kbd_ev[kbd_ev_tail].ctrl;
         ev->alt     = kbd_ev[kbd_ev_tail].alt;
+        ev->ext     = kbd_ev[kbd_ev_tail].ext;
         ev->ch      = kbd_ev[kbd_ev_tail].ch;
     }
     kbd_ev_tail = (kbd_ev_tail + 1) % KBD_EV_SIZE;
