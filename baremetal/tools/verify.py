@@ -1499,6 +1499,34 @@ def check_stage22c(base):
                "wait_count(q, 1", "wait_count(q, 2", "GREEN", "RED")))
 
 
+def check_stage22d(base):
+    """Stage2.2d：PE 退出回收 -> 内核 WM 串行交接（不做并发合成）"""
+    km = _src(base, "kernel64/kmain64.c")
+    um = _src(base, "kernel64/umsched.c")
+    demo = _src(base, "user/msg_demo.c")
+    mk = open(os.path.join(base, "Makefile"), encoding="utf-8").read()
+    ht = open(os.path.join(base, "tools/pe_wm_handoff_test.py"), encoding="utf-8").read()
+
+    check("S2.2d kmain 阻塞运行 PE 后记录 finished 回收码，gui 下再进 wm",
+          "umsched_run_pe(boot_autorun)" in km and
+          "finished rc=%d" in km and
+          "wm_init();" in km and "wm_run();" in km)
+    check("S2.2d 回收路径在 alive 归零后返回（不残留僵尸进程）",
+          "while (alive > 0)" in um and "umsched_thread_died" in um and
+          "all user processes finished" in um)
+
+    check("S2.2d MSG.EXE 支持 q 退出并走 ExitProcess（而非永久循环保活）",
+          "MSG_EXIT" in demo and "'q'" in demo and "break;" in demo and
+          "ExitProcess(0)" in demo)
+
+    check("S2.2d Makefile 提供 handoff-test",
+          "handoff-test" in mk and "tools/pe_wm_handoff_test.py" in mk)
+    check("S2.2d 自动化：空格确认交互 -> q -> finished + WM READY -> 原色块被覆盖",
+          all(t in ht for t in
+              ('sendkey("q")', "WM READY", "finished rc=", "MSG_KEY_OK",
+               "dist(wm_c, GREEN)", "mouse=1")))
+
+
 def main():
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     check_elf(os.path.join(base, "build/boot32.elf"), False,
@@ -1549,6 +1577,7 @@ def main():
     check_stage22(base)
     check_stage22b(base)
     check_stage22c(base)
+    check_stage22d(base)
     check_hosttests(base)
 
     print("=" * 62)

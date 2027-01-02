@@ -279,6 +279,12 @@ msg-test: $(BUILD)/fhos.img $(MSG_PE)
 	$(PYTHON) tools/msg_pe_test.py \
 	    --img $(BUILD)/fhos.img --pe $(MSG_PE)
 
+# ---- Stage2.2d：PE 退出回收 -> 内核 WM 接管 ----
+.PHONY: handoff-test
+handoff-test: $(BUILD)/fhos.img $(MSG_PE)
+	$(PYTHON) tools/pe_wm_handoff_test.py \
+	    --img $(BUILD)/fhos.img --pe $(MSG_PE)
+
 clean:
 	rm -rf $(BUILD)
 # 6MB 映像的同一份代码：验证"映像可以超过 2MB"（Stage1.8.2）

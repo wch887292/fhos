@@ -124,7 +124,7 @@ void _start(void)
     text(WX + 12, WY + 9, "Fhzfhos Stage2.2c Message PE", CLR_WHITE, CLR_TITLE, 1);
     text(WX + 24, WY + 64, "GetMessageA blocks until input...",
          CLR_BLACK, CLR_CLIENT, 0);
-    text(WX + 24, WY + 92, "WM_CHAR via syscall 74 INPUT_WAIT",
+    text(WX + 24, WY + 92, "SPACE toggle, Q quit to desktop",
          CLR_BLACK, CLR_CLIENT, 0);
     text(WX + 24, WY + 120, "count: 0", CLR_BLACK, CLR_CLIENT, 0);
 
@@ -143,7 +143,6 @@ void _start(void)
         if (msg.message == WM_CHAR && msg.wParam == (u64)' ') {
             count++;
             green = !green;
-
             g_dc = GetDC(0);
             rect(BOX_X - 4, BOX_Y - 4,
                  BOX_X + BOX_S + 4, BOX_Y + BOX_S + 40, CLR_CLIENT);
@@ -164,6 +163,13 @@ void _start(void)
             ReleaseDC(0, g_dc);
 
             puts_serial("MSG_KEY_OK\n");
+        }
+
+        /* Stage2.2d：q 退出 PE，交回内核桌面（验证进程回收 + WM 接管） */
+        if (msg.message == WM_CHAR &&
+            (msg.wParam == (u64)'q' || msg.wParam == (u64)'Q')) {
+            puts_serial("MSG_EXIT\n");
+            break;
         }
     }
 
