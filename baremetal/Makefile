@@ -300,6 +300,20 @@ edit-test: $(BUILD)/fhos.img $(EDIT_PE)
 	$(PYTHON) tools/edit_pe_test.py \
 	    --img $(BUILD)/fhos.img --pe $(EDIT_PE)
 
+# ---- Stage1.13：多簇写/跨簇追加/覆盖收缩 掉电边界测试 ----
+FSBIG_PE := $(BUILD)/FSBIG.EXE
+
+$(FSBIG_PE): user/fsbound_demo.c | $(BUILD)
+	$(MINGW) -nostartfiles -O2 -Wall \
+	    -Wl,--entry,_start -Wl,--subsystem,console \
+	    -Wl,--image-base,0x8000000000 \
+	    -o $@ $< -lmsvcrt -lkernel32
+	@echo "[ok] FSBIG.EXE $$(stat -c%s $@) bytes (FAT boundary PE)"
+
+.PHONY: fsbound-test
+fsbound-test: $(BUILD)/fhos.img $(FSBIG_PE)
+	$(PYTHON) tools/fsbound_test.py --img $(BUILD)/fhos.img --pe $(FSBIG_PE)
+
 clean:
 	rm -rf $(BUILD)
 # 6MB 映像的同一份代码：验证"映像可以超过 2MB"（Stage1.8.2）

@@ -1566,6 +1566,50 @@ def check_stage22e(base):
                "EDIT_RESULT:abc", "EDIT_READY", "EDIT_EXIT")))
 
 
+def check_fs_boundary(base):
+    """Stage1.13：多簇写/跨簇追加/覆盖收缩的实现与测试接线守护。"""
+    def read(rel):
+        p = os.path.join(base, rel)
+        if not os.path.exists(p):
+            return ""
+        with open(p, encoding="utf-8") as f:
+            return f.read()
+
+    fs = read("kernel64/fat32.c")
+    demo = read("user/fsbound_demo.c")
+    test = read("tools/fsbound_test.py")
+    mk = read("Makefile")
+    doc = read("RUN-STAGE19.md")
+
+    check("S1.13 FAT 追加按总簇数补链并从旧大小偏移续写",
+          "while (have < need)" in fs and
+          "old_size % csize" in fs)
+    check("S1.13 覆盖写用新长度更新目录项并回收旧簇链",
+          "make_dir_entry(secbuf + slot_off, name, first, len)" in fs and
+          "free_chain(old.start_cluster)" in fs)
+    try:
+        wf = fs[fs.index("int fat32_write_file"):
+                fs.index("fat32_write_file_console")]
+        alloc_ok = ("fat_set_entry(c, FAT_EOC)" in wf and
+                    wf.index("fat_set_entry(c, FAT_EOC)") <
+                    wf.index("fat_set_entry(prev, c)") and
+                    "if (off < len) return -5;" in wf)
+    except ValueError:
+        alloc_ok = False
+    check("S1.13 新建链逐簇立即 EOC 占位且写不满时报错（防重复分配自环）",
+          alloc_ok)
+    check("S1.13 多簇读跨簇时复位簇内位置",
+          "fat32_read" in fs and "pos = 0;" in fs)
+    check("S1.13 边界 PE 覆盖整簇写/跨簇追加/长改短并输出标记",
+          all(s in demo for s in (
+              "4096u", "1500u", '"a"', "FS_WRITE_OK", "FS_REBOOT_OK",
+              "SHRINK.TXT")))
+    check("S1.13 掉电脚本/Makefile/文档接通 fsbound-test",
+          bool(test) and "SIGKILL" in test and "FS_REBOOT_OK" in test and
+          "FSBIG.EXE" in mk and "fsbound-test:" in mk and
+          "fsbound_demo.c" in mk and "fsbound_test.py" in doc)
+
+
 def main():
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     check_elf(os.path.join(base, "build/boot32.elf"), False,
@@ -1618,6 +1662,7 @@ def main():
     check_stage22c(base)
     check_stage22d(base)
     check_stage22e(base)
+    check_fs_boundary(base)
     check_hosttests(base)
 
     print("=" * 62)

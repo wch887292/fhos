@@ -526,19 +526,23 @@ int fat32_write_file_dir(u32 dir_cluster, const char *name, const u8 *data, u32 
             slot_cl = slot_sec;                 /* 标记已定位到槽位 */
     }
 
-    /* 1) 分配并串链 */
+    /* 1) 分配并串链。
+     * 关键：每拿到一个新簇必须立刻把它的 FAT 项写成 EOC 占位，
+     * 否则该簇在 fat_find_free 眼里仍是"空闲"（FAT 项为 0），
+     * 下一轮会被重复分配、并形成自环覆盖。曾导致 8 簇文件只建成
+     * 约一半链，目录 size 与链长不符，追加时返回 -8。 */
     for (i = 0; i < need; i++) {
         c = fat_find_free();
         if (c == 0) return -2;
         if (zero_cluster(c) != 0) return -4;
+        if (fat_set_entry(c, FAT_EOC) != 0) return -4;   /* 先占用本簇 */
         if (prev) {
-            if (fat_set_entry(prev, c) != 0) return -4;
+            if (fat_set_entry(prev, c) != 0) return -4;  /* 再把前驱接到本簇 */
         } else {
             first = c;
         }
         prev = c;
     }
-    if (fat_set_entry(prev, FAT_EOC) != 0) return -4;
 
     /* 2) 写数据 */
     {
@@ -551,6 +555,9 @@ int fat32_write_file_dir(u32 dir_cluster, const char *name, const u8 *data, u32 
             off += chunk;
             c = fat_next_cluster(c);
         }
+        /* 链不足时不能静默成功：否则目录 size 大于实际可读数据，
+         * 后续追加/读回都会出现难以定位的不一致。 */
+        if (off < len) return -5;
     }
 
     /* 3) 目录项：有旧槽位就原地改，没有就找空槽 */

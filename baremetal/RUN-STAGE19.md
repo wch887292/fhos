@@ -63,6 +63,7 @@ make check                        # 同上（含宿主单元测试）
 make persist-test                 # 等价于 persist_test.py（需 qemu-system-x86_64）
 make pe-persist-test              # PERSIST.EXE：fhcrt stdio 写文件掉电回环
 make w32-persist-test             # W32FILE.EXE：Win32 CreateFile/WriteFile 掉电回环
+make fsbound-test                 # FSBIG.EXE：多簇/跨簇追加/覆盖收缩掉电边界
 ```
 
 `qdesk.py` 判定条件：串口出现 `WM READY`、首帧颜色数 ≥8、光标移动有像素变化、
@@ -81,14 +82,20 @@ make w32-persist-test             # W32FILE.EXE：Win32 CreateFile/WriteFile 掉
 `PE_REBOOT_OK`，宿主再复核镜像字节。`autorun=NAME.EXE` 是通用开机自启
 钩子，正常数据盘不配置即不触发。
 
+`fsbound_test.py`（`make fsbound-test`）专压 FAT32 多簇边界：`FSBIG.EXE`
+先整簇写 4096B、再跨簇追加 1500B（共 5596B，末尾带魔串），并把
+`SHRINK.TXT` 从 3000B 覆盖成很短内容验证目录 `size` 收缩与旧链回收；
+首次 `FS_WRITE_OK` 后 SIGKILL，重启只读复核出 `FS_REBOOT_OK`。
+
 ## 6. 已知边界
 
 - 无窗口缩放/最小化/关闭语义（右上角方块只是视觉标记）
 - 无控件、无裁剪区域、无子窗口
 - 8x16 字库只有 ASCII，中文显示为 `?`
 - 文件系统为根目录单层 8.3 短名 FAT32；已支持新建/覆盖/真追加写与
-  `FLUSH CACHE EXT`，掉电持久性由 `persist_test.py`（内核自检）与
-  `pe_persist_test.py`（真实 PE/fhcrt stdio）双重守护；
+  `FLUSH CACHE EXT`，掉电持久性由 `persist_test.py`（内核自检）、
+  `pe_persist_test.py`（真实 PE/fhcrt stdio 与 Win32 句柄）和
+  `fsbound_test.py`（多簇/追加/覆盖收缩边界）三重守护；
   用户态写为"内存攒批、`fclose` 整文件落盘"模型，写流仅支持回到开头，
   暂不支持随机定位写；暂不支持子目录路径、长文件名、删除与重命名
 - Win32 文件 API 由 fhcrt 在用户态承接：`CreateFileA/WriteFile/ReadFile/
