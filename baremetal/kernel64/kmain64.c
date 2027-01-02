@@ -8,6 +8,7 @@
 #include "wm.h"
 #include "mouse.h"
 #include "fs.h"
+#include "surf.h"
 
 /* ============================================================
  * Fhzfhos kernel64 主流程
@@ -25,6 +26,7 @@ static char boot_cfg_text[BOOT_CFG_MAX + 1];
 static int  boot_gui  = 0;
 static int  boot_mouse = 1;
 static int  boot_persist = 0;   /* BOOT.CFG persist=1：跑写盘掉电自检 */
+static int  boot_surfdemo = 0; /* Stage2.2f1：桌面 + 离屏表面合成自检 */
 static char boot_autorun[32];  /* BOOT.CFG autorun=NAME.EXE：开机自动跑 PE */
 
 void klog(const char *fmt, ...)
@@ -526,6 +528,64 @@ static void run_persist_selftest(void)
     klog("PERSIST WRITE_OK size=%u crc=%08x", got, exp_crc);
 }
 
+/* Stage2.2f1：多窗合成第一刀的可见自检。
+ * 真 wm 桌面先整屏合成，再把一张"PE 后备表面"（离屏 surf）blit 到固定
+ * 窗口位置并描边，证明桌面与外部像素表面能同屏共存、裁剪/颜色/文字正确。
+ * 此时尚未接 PE GDI 重定向与并发调度（f1b/f1c），内容由内核绘制。 */
+#define SURF_WIN_X 212
+#define SURF_WIN_Y 140
+#define SURF_WIN_W 600
+#define SURF_WIN_H 360
+
+static void run_surf_demo(void)
+{
+    void *mem;
+    struct surf pe;
+
+    mem = pmm_alloc_2m();     /* 600*360*4 ≈ 844KB，一块 2MB 足够且物理连续 */
+    if (!mem) {
+        klog("SURF_DEMO_FAIL no surface memory");
+        return;
+    }
+
+    surf_init(&pe, (u32 *)mem, SURF_WIN_W, SURF_WIN_H, SURF_WIN_W * 4u);
+    surf_clear(&pe, GFX_WHITE);
+
+    /* 标题栏 + 客户区文字 + 两个色块（坐标均为窗口表面内坐标） */
+    surf_fill_rect(&pe, 0, 0, SURF_WIN_W, 32, GFX_BLUE);
+    surf_text(&pe, 14, 9, "Fhzfhos Stage2.2f PE Surface",
+              GFX_WHITE, GFX_BLUE);
+    surf_text(&pe, 20, 58,
+              "offscreen back buffer -> compositor blit",
+              0x00202020u, GFX_WHITE);
+
+    surf_fill_rect(&pe, 24, 96, 150, 84, GFX_RED);
+    surf_text(&pe, 60, 130, "RED", GFX_WHITE, GFX_RED);
+    surf_fill_rect(&pe, 194, 96, 150, 84, GFX_GREEN);
+    surf_text(&pe, 240, 130, "GREEN", GFX_WHITE, GFX_GREEN);
+
+    surf_text(&pe, 20, 220, "same screen as the kernel WM desktop,",
+              0x00202020u, GFX_WHITE);
+    surf_text(&pe, 20, 242, "clipped and composited by surf_blit/gfx_blit.",
+              0x00202020u, GFX_WHITE);
+    surf_text(&pe, 20, 318, "Stage2.2f1 surface/compositor foundation",
+              GFX_GRAY, GFX_WHITE);
+
+    /* 先画真桌面，再叠加 PE 表面窗口与外框 */
+    wm_init();
+    gfx_blit_pixels(SURF_WIN_X, SURF_WIN_Y, pe.px,
+                    SURF_WIN_W, SURF_WIN_H, SURF_WIN_W * 4u);
+    gfx_frame_rect(SURF_WIN_X - 1, SURF_WIN_Y - 1,
+                   SURF_WIN_W + 2, SURF_WIN_H + 2, GFX_BLACK);
+
+    klog("SURF_DEMO_READY %dx%d at %d,%d",
+         SURF_WIN_W, SURF_WIN_H, SURF_WIN_X, SURF_WIN_Y);
+
+    /* 静态呈现：测试脚本截图后下电；不进入调度/wm_run。 */
+    for (;;)
+        __asm__ volatile("hlt");
+}
+
 void kmain64(void)
 {
     console_init();
@@ -597,6 +657,7 @@ void kmain64(void)
     boot_gui   = cfg_flag("gui",   0);
     boot_mouse = cfg_flag("mouse", 1);
     boot_persist = cfg_flag("persist", 0);
+    boot_surfdemo = cfg_flag("surfdemo", 0);
     cfg_str("autorun", boot_autorun, sizeof(boot_autorun));
     if (boot_cfg_text[0])
         klog("boot: BOOT.CFG found (%u bytes) gui=%d mouse=%d",
@@ -620,6 +681,15 @@ void kmain64(void)
             klog("boot: graphics initialized before autorun");
         else
             klog("boot: gui=1 gfx_init failed rc=%d", grc);
+    }
+
+    /* Stage2.2f1：合成表面自检（独立开关，呈现后挂住供截图） */
+    if (boot_surfdemo) {
+        if (gfx_ready()) {
+            klog("boot: surfdemo=1, compositor surface demo");
+            run_surf_demo();   /* 不返回 */
+        }
+        klog("boot: surfdemo=1 but framebuffer unavailable");
     }
 
     /* Stage1.11：开机自动运行指定 PE（BOOT.CFG autorun=NAME.EXE）。

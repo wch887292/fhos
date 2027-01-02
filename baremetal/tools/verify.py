@@ -1610,6 +1610,35 @@ def check_fs_boundary(base):
           "fsbound_demo.c" in mk and "fsbound_test.py" in doc)
 
 
+def check_stage22f1(base):
+    """Stage2.2f1：离屏表面 + 合成 blit 地基（多窗同屏第一刀）"""
+    sh = _src(base, "kernel64/surf.h")
+    sc = _src(base, "kernel64/surf.c")
+    gfxc = _src(base, "kernel64/gfx.c")
+    km = _src(base, "kernel64/kmain64.c")
+    mk = open(os.path.join(base, "Makefile"), encoding="utf-8").read()
+    ct = open(os.path.join(base, "tools/surf_comp_test.py"), encoding="utf-8").read()
+
+    check("S2.2f1 surf 模块定义带跨度/尺寸的像素表面",
+          "struct surf" in sh and "pitch4" in sh and "surf_blit" in sh)
+    check("S2.2f1 surf 矩形填充与 blit 做边界裁剪（负坐标/越界）",
+          "x0 = x < 0" in sc and "if (dx < 0)" in sc and
+          "surf_blit_rect" in sc and "FONT_WIDTH" in sc)
+    check("S2.2f1 gfx 提供到帧缓冲的合成 blit（volatile 目标写）",
+          "gfx_blit_pixels" in gfxc and "volatile u32 *drow" in gfxc)
+    check("S2.2f1 kmain 提供 surfdemo 合成自检：wm 桌面 + 离屏表面叠加",
+          "boot_surfdemo" in km and "run_surf_demo" in km and
+          "wm_init();" in km and "gfx_blit_pixels(" in km and
+          "SURF_DEMO_READY" in km)
+    check("S2.2f1 Makefile 纳入 surf.c 并提供 surf-test",
+          "kernel64/surf.c" in mk and "surf-test" in mk and
+          "tools/surf_comp_test.py" in mk)
+    check("S2.2f1 自动化采样标题/客户/红绿块/任务栏并等待 READY",
+          all(t in ct for t in
+              ("SURF_DEMO_READY", "title-blue", "client-white",
+               "red-block", "green-block", "taskbar")))
+
+
 def main():
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     check_elf(os.path.join(base, "build/boot32.elf"), False,
@@ -1663,6 +1692,7 @@ def main():
     check_stage22d(base)
     check_stage22e(base)
     check_fs_boundary(base)
+    check_stage22f1(base)
     check_hosttests(base)
 
     print("=" * 62)

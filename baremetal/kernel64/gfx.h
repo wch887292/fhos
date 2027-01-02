@@ -38,4 +38,9 @@ void gfx_char(s32 x, s32 y, char ch, u32 fg, u32 bg);
 void gfx_text(s32 x, s32 y, const char *s, u32 fg, u32 bg);
 void gfx_test_screen(void);   /* 自检彩条 + 窗口 + 文字 */
 
+/* Stage2.2f1：把内存表面（RGBX，pitch_bytes 为行字节跨度）合成到屏幕，
+ * 按屏幕边界裁剪。目标写帧缓冲用 volatile，避免 MMIO 存储被优化。 */
+void gfx_blit_pixels(s32 dx, s32 dy, const u32 *src,
+                     s32 sw, s32 sh, u32 pitch_bytes);
+
 #endif

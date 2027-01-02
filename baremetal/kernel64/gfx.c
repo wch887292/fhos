@@ -216,6 +216,30 @@ void gfx_text(s32 x, s32 y, const char *s, u32 fg, u32 bg)
     }
 }
 
+void gfx_blit_pixels(s32 dx, s32 dy, const u32 *src,
+                     s32 sw, s32 sh, u32 pitch_bytes)
+{
+    s32 row, col;
+    u32 pitch4;
+
+    if (!g_ready || !g_fb || !src || sw <= 0 || sh <= 0) return;
+    pitch4 = pitch_bytes ? (pitch_bytes / 4u) : (u32)sw;
+
+    /* 源矩形按目标屏幕裁剪（dx/dy 可能为负或部分越界） */
+    if (dx < 0) { s32 cut = -dx; src += cut; sw -= cut; dx = 0; }
+    if (dy < 0) { s32 cut = -dy; src += (u32)cut * pitch4; sh -= cut; dy = 0; }
+    if (dx + sw > (s32)g_width)  sw = (s32)g_width - dx;
+    if (dy + sh > (s32)g_height) sh = (s32)g_height - dy;
+    if (sw <= 0 || sh <= 0) return;
+
+    for (row = 0; row < sh; row++) {
+        volatile u32 *drow = g_fb + (u32)(dy + row) * (g_pitch / 4u) + (u32)dx;
+        const u32 *srow = src + (u32)row * pitch4;
+        for (col = 0; col < sw; col++)
+            drow[col] = srow[col];
+    }
+}
+
 void gfx_test_screen(void)
 {
     static const u32 bars[] = {

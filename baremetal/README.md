@@ -9,7 +9,7 @@
 构建产物 `build/fhos.img` 是裸磁盘镜像，`dd` 写入 U 盘即可在普通 PC 上从 BIOS 启动；同一份镜像也能在 QEMU(x86_64) 里跑。
 
 ```
-当前阶段（Stage2.2e）：完整键盘消息与可编辑文本框——内核处理 0xE0 扩展前缀并在消息 flags bit3 透传，fhcrt 增加 set1→虚拟键码映射（方向/Delete/回车/退格等）与 `memmove` 导出，新增 EDIT.EXE 支持插入/退格/删除/光标移动/回车提交/Esc 退出，`make edit-test` 自动注入按键验证 `abd` 与光标中间插入 `abc`，`make check` 422 项全过。（Stage2.2d：PE 退出→回收→wm 接管串行闭环，`make handoff-test`；Stage2.2c：74 号阻塞等待 + `GetMessageA/PeekMessageA`；Stage2.2b：73 号键盘消息与 `make input-test`；Stage2.2a：GUI PE 经 user32/gdi32 stub 画窗口；Stage2.1：65-72 号文件命名空间调用与 Win32 文件 API、PE 掉电回环；Stage2.0：多级路径/cwd 与目录操作、错误码分级）
+当前阶段（Stage2.2f1）：多窗同屏合成地基——新增纯内存离屏表面 `surf`（裁剪/文字/blit）与 `gfx_blit_pixels`，`surfdemo=1` 时真 wm 桌面与一张 PE 离屏窗口同屏合成，`make surf-test` 五点像素采样全中，`make check` 428 项全过；下一步 f1b 把 PE GDI 重定向到窗口表面。（Stage2.2e：E0/VK 完整键盘与可编辑文本框 `make edit-test`；Stage2.2d：PE 退出→回收→wm 接管 `make handoff-test`；Stage2.2c：74 号阻塞等待 + `GetMessageA/PeekMessageA`；Stage2.2b：73 号键盘消息；Stage2.2a：GUI PE 经 user32/gdi32 画窗；Stage2.1：65-72 号文件调用与 Win32 文件 API；Stage2.0：多级路径/cwd 与目录操作）
 已具备：长模式内核 + 进程对象 + 调度 + SYSCALL/SYSRET 与 Nt* 路由 + PCI/AHCI(SATA DMA 读/写)
         + VFS/FAT32 读写（ls / cat / write 真读写真盘）+ 用户段/TSS + ring3 调用 + 每进程独立 PML4
         + 4 个 ring3 进程同队列轮转、切换时换 CR3 与 TSS.RSP0 + PE32+ 映像从 FAT32 装载后 ring3 执行

@@ -69,7 +69,8 @@ KERNEL64_C := kernel64/kmain64.c kernel64/console.c kernel64/serial.c \
               kernel64/fhrpc.c kernel64/syscall.c kernel64/usermode.c \
               kernel64/umsched.c kernel64/pe.c kernel64/win32.c \
               kernel64/wm.c \
-              kernel64/gfx.c
+              kernel64/gfx.c \
+              kernel64/surf.c
 KERNEL64_OBJS := $(patsubst %.S,$(BUILD)/%.o,$(KERNEL64_S)) \
                  $(patsubst %.c,$(BUILD)/%.o,$(KERNEL64_C)) \
                  $(USER_BLOB) $(HEAP_BLOB) $(FHCRT_BLOB)
@@ -313,6 +314,11 @@ $(FSBIG_PE): user/fsbound_demo.c | $(BUILD)
 .PHONY: fsbound-test
 fsbound-test: $(BUILD)/fhos.img $(FSBIG_PE)
 	$(PYTHON) tools/fsbound_test.py --img $(BUILD)/fhos.img --pe $(FSBIG_PE)
+
+# ---- Stage2.2f1：离屏表面 + wm 桌面合成 ----
+.PHONY: surf-test
+surf-test: $(BUILD)/fhos.img
+	$(PYTHON) tools/surf_comp_test.py --img $(BUILD)/fhos.img
 
 clean:
 	rm -rf $(BUILD)
